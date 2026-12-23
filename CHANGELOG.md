@@ -1,0 +1,70 @@
+# Changelog
+
+English | [简体中文](CHANGELOG_CN.md)
+
+All notable changes to Boostree are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## v20261223
+
+### Changed
+
+- Renamed the project to **Boostree**: a high-performance, pure Go inference
+  engine for Gradient Boosted Decision Trees.
+- Renamed the Go module to `github.com/llgoer/boostree` and the root package to
+  `boostree`.
+- Rewrote the repository based on `go-xgboost`, keeping the unified `Ensemble`
+  API while upgrading it to Go 1.21.
+- Replaced the legacy `leaves.go` / `leaves_test.go` entry files with
+  `ensemble.go` / `ensemble_test.go`.
+- Updated `README.md`, added `README_CN.md`, and refreshed package documentation
+  and examples for the new project name and module path.
+
+### Added
+
+- Modern `xgb` inference runtime for XGBoost 1.6+/2.x/3.x models:
+  - Native JSON and UBJSON model loading, including bare `NaN`, `Infinity` and
+    `-Infinity` numeric literals.
+  - `float32` prediction semantics aligned with XGBoost 3.x.
+  - `base_score` margin conversion (`ProbToMargin`) and objective transforms.
+  - Iteration range control, including `best_iteration` truncation,
+    `iteration_indptr`, `tree_info` and `num_parallel_tree`.
+  - Numerical, categorical and missing-value splits with strict `<` comparison.
+  - Vector-leaf multi-target trees, DART `weight_drop` and `gblinear` models.
+  - Objectives including `binary:logistic`, `reg:logistic`, `binary:logitraw`,
+    `multi:softprob`, `multi:softmax`, `count:poisson`, `reg:gamma`,
+    `reg:tweedie`, `reg:squaredlog1perror`, `binary:hinge`, `survival:aft`,
+    `survival:cox`, `reg:normal`, `reg:quantileerror` and
+    `reg:expectileerror`.
+  - Compact breadth-first arena layout, branchless split-key comparison and
+    lockstep traversal with scalar fallback for categorical/deep trees.
+  - Reusable process-wide worker pool and 256-row prediction blocks with
+    `PredictOptions.Workers` parallelism.
+  - Dense, CSR sparse and per-row `BaseMargin` prediction (`PredictCSR`,
+    `PredictRawCSR`).
+  - TreeSHAP (`PredictContribs`, `PredictInteractions`), approximate
+    contributions (`ApproxContribs`) and feature importance (`Weight`,
+    `TotalGain`, `Gain`, `TotalCover`, `Cover`) with optional
+    `LoadOptions{KeepStats: true}`.
+- Pure Go ONNX `TreeEnsembleClassifier` import for binary logistic and
+  multiclass softmax models, including missing-value branch tracking.
+- Unified model loading auto-detects modern XGBoost JSON/UBJSON/ONNX models in
+  `XGEnsembleFromFile` and related loaders.
+- LightGBM 4.x support:
+  - `text` and `JSON` model formats for versions `v2`, `v3` and `v4`.
+  - `gbdt`, `rf` and `dart`, plus linear trees (`is_linear=1`).
+  - Extended objectives and transforms (`regression` including `sqrt`,
+    `regression_l1`, `huber`, `fair`, `mape`, `quantile`, `poisson`, `gamma`,
+    `tweedie`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`,
+    `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `custom` and
+    LightGBM aliases).
+- Property tests, fuzz targets, benchmarks, XGBoost 2.1 compatibility fixtures,
+  LightGBM 4.x fixtures and ONNX test models.
+- Added the XGBoost algorithm introduction under `docs/`.
+- Added copyright attribution for `llgoer` in `LICENSE.md`.
+
+### Removed
+
+- Removed the superseded `leaves.go` and `leaves_test.go` files.

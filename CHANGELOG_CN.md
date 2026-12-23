@@ -1,0 +1,46 @@
+# 更新记录
+
+[English](CHANGELOG.md) | 简体中文
+
+本文件记录 Boostree 的所有重要变更。
+
+格式基于 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)，版本号遵循
+[Semantic Versioning](https://semver.org/)。
+
+## v20261223
+
+### 变更
+
+- 项目更名为 **Boostree**：一个用于梯度提升决策树的高性能纯 Go 推理引擎。
+- Go 模块路径更名为 `github.com/llgoer/boostree`，根包名改为 `boostree`。
+- 基于 `go-xgboost` 重写本仓库，保留统一的 `Ensemble` API，并将 Go 版本升级至 1.21。
+- 使用 `ensemble.go` / `ensemble_test.go` 替换旧的 `leaves.go` / `leaves_test.go` 入口文件。
+- 更新 `README.md`，新增 `README_CN.md`，并刷新包文档与示例中的项目名称和模块路径。
+
+### 新增
+
+- 面向 XGBoost 1.6+/2.x/3.x 的现代 `xgb` 推理运行时：
+  - 支持原生 JSON 与 UBJSON 模型格式，包括裸 `NaN`、`Infinity`、`-Infinity` 数值字面量。
+  - 与 XGBoost 3.x 对齐的 `float32` 预测语义。
+  - 支持 `base_score` 的 margin 转换（`ProbToMargin`）与目标函数转换。
+  - 支持迭代范围控制，包括 `best_iteration` 截断、`iteration_indptr`、`tree_info` 与 `num_parallel_tree`。
+  - 支持数值分裂、类别分裂及缺失值分裂，数值比较使用严格 `<`。
+  - 支持 vector-leaf 多目标树、DART `weight_drop` 与 `gblinear` 模型。
+  - 支持目标函数：`binary:logistic`、`reg:logistic`、`binary:logitraw`、`multi:softprob`、`multi:softmax`、`count:poisson`、`reg:gamma`、`reg:tweedie`、`reg:squaredlog1perror`、`binary:hinge`、`survival:aft`、`survival:cox`、`reg:normal`、`reg:quantileerror` 与 `reg:expectileerror`。
+  - 紧凑 BFS arena 布局、无分支分裂 key 比较与锁步遍历；类别分裂/超深树自动回退标量遍历。
+  - 可复用的进程级 worker pool，以及基于 256 行分块的 `PredictOptions.Workers` 并行预测。
+  - 支持 dense、CSR 稀疏预测与逐样本 `BaseMargin`（`PredictCSR`、`PredictRawCSR`）。
+  - 支持 TreeSHAP（`PredictContribs`、`PredictInteractions`）、近似贡献（`ApproxContribs`）与特征重要性（`Weight`、`TotalGain`、`Gain`、`TotalCover`、`Cover`），统计信息通过 `LoadOptions{KeepStats: true}` 按需加载。
+- 支持纯 Go 导入 ONNX `TreeEnsembleClassifier` 模型，覆盖二分类 logistic 与多分类 softmax，并支持缺失值分支跟踪。
+- 统一模型加载函数（`XGEnsembleFromFile` 等）自动识别现代 XGBoost JSON/UBJSON/ONNX 模型。
+- LightGBM 4.x 支持：
+  - 支持 `text` 与 `JSON` 模型格式，兼容版本 `v2`、`v3`、`v4`。
+  - 支持 `gbdt`、`rf`、`dart` 与线性树（`is_linear=1`）。
+  - 扩展目标函数与转换：`regression`（含 `sqrt`）、`regression_l1`、`huber`、`fair`、`mape`、`quantile`、`poisson`、`gamma`、`tweedie`、`binary`、`multiclass`、`multiclassova`、`cross_entropy`、`cross_entropy_lambda`、`lambdarank`、`rank_xendcg`、`custom` 及 LightGBM 别名。
+- 新增 property 测试、fuzz 测试、benchmark、XGBoost 2.1 兼容测试数据、LightGBM 4.x 测试数据以及 ONNX 测试模型。
+- 在 `docs/` 下新增 XGBoost 算法通俗讲解文档。
+- 在 `LICENSE.md` 中增加 `llgoer` 的版权声明。
+
+### 移除
+
+- 移除已被替代的 `leaves.go` 与 `leaves_test.go`。
