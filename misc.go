@@ -1,4 +1,4 @@
-package leaves
+package boostree
 
 func GetNLeaves(trees []lgTree) []int {
 	result := make([]int, len(trees))

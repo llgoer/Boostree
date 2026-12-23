@@ -1,15 +1,16 @@
-package leaves
+package boostree
 
 import (
 	"math"
 
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 // xgEnsemble is XGBoost model (ensemble of trees)
 type xgEnsemble struct {
 	Trees            []lgTree
 	MaxFeatureIdx    int
+	nFeatures        int
 	nRawOutputGroups int
 	BaseScore        float64
 	WeightDrop       []float64
@@ -26,6 +27,9 @@ func (e *xgEnsemble) NRawOutputGroups() int {
 }
 
 func (e *xgEnsemble) NFeatures() int {
+	if e.nFeatures > 0 {
+		return e.nFeatures
+	}
 	if e.MaxFeatureIdx > 0 {
 		return e.MaxFeatureIdx + 1
 	}

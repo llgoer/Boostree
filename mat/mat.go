@@ -1,6 +1,6 @@
 /*
-Package mat provides matrix structures and loaders for `leaves` tests.
-`leaves` API doesn't depend on `mat.*`
+Package mat provides matrix structures and loaders for Boostree tests.
+Boostree API doesn't depend on `mat.*`
 */
 package mat
 

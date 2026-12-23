@@ -1,4 +1,4 @@
-package leaves
+package boostree
 
 import (
 	"bufio"
@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dmitryikh/leaves/transformation"
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 type lgEnsembleJSON struct {
@@ -19,10 +18,9 @@ type lgEnsembleJSON struct {
 	NumClasses           int               `json:"num_class"`
 	NumTreesPerIteration int               `json:"num_tree_per_iteration"`
 	MaxFeatureIdx        int               `json:"max_feature_idx"`
+	Objective            string            `json:"objective"`
+	AverageOutput        bool              `json:"average_output"`
 	Trees                []json.RawMessage `json:"tree_info"`
-	// TODO: lightgbm should support the next fields
-	// AverageOutput bool   `json:"average_output"`
-	// Objective     string `json:"objective"`
 }
 
 type lgTreeJSON struct {
@@ -47,36 +45,21 @@ type lgNodeJSON struct {
 	RightChildRaw json.RawMessage `json:"right_child"`
 	LeftChild     interface{}
 	RightChild    interface{}
+
+	// Leaf fields (present when this JSON object is a leaf).
+	LeafValue    *float64  `json:"leaf_value"`
+	LeafConst    *float64  `json:"leaf_const"`
+	LeafFeatures []uint32  `json:"leaf_features"`
+	LeafCoeff    []float64 `json:"leaf_coeff"`
 }
 
-// lgObjective keeps parsed data from 'objective' field of lightgbm txt format
-// 'multiclass num_class:13' parsed to
-// lgObjective{name: 'multiclass', param: 'num_class', value:13}
-type lgObjective struct {
-	name  string
-	param string
-	value int
-}
-
-func lgObjectiveParse(objective string) (lgObjective, error) {
-	tokens := strings.Split(objective, " ")
-	objectiveStruct := lgObjective{}
-	errorMsg := fmt.Errorf("unexpected objective field: '%s'", objective)
-	if len(tokens) != 2 {
-		return objectiveStruct, errorMsg
-	}
-	objectiveStruct.name = tokens[0]
-	paramTokens := strings.Split(tokens[1], ":")
-	if len(paramTokens) != 2 {
-		return objectiveStruct, errorMsg
-	}
-	objectiveStruct.param = paramTokens[0]
-	value, err := strconv.Atoi(paramTokens[1])
-	if err != nil {
-		return objectiveStruct, errorMsg
-	}
-	objectiveStruct.value = value
-	return objectiveStruct, nil
+// lgLeafJSON is a parsed LightGBM JSON leaf, including optional linear-tree
+// parameters (leaf_const/leaf_features/leaf_coeff).
+type lgLeafJSON struct {
+	LeafValue    float64
+	LeafConst    *float64
+	LeafFeatures []uint32
+	LeafCoeff    []float64
 }
 
 func convertMissingType(decisionType uint32) (uint8, error) {
@@ -98,6 +81,92 @@ var stringToMissingType = map[string]uint8{
 	"None": 0,
 	"Zero": missingZero,
 	"NaN":  missingNan,
+}
+
+// parseLGLinearLeaves parses LightGBM linear-tree fields (is_linear=1):
+// leaf_const, num_features, leaf_features and leaf_coeff.
+func parseLGLinearLeaves(params map[string]string, numLeaves int) ([]lgLinearLeaf, error) {
+	leafConst := make([]float64, numLeaves)
+	if raw, ok := params["leaf_const"]; ok && strings.TrimSpace(raw) != "" {
+		fields := strings.Fields(raw)
+		if len(fields) != numLeaves {
+			return nil, fmt.Errorf("leaf_const length %d != num_leaves %d", len(fields), numLeaves)
+		}
+		for i, f := range fields {
+			v, err := strconv.ParseFloat(f, 64)
+			if err != nil {
+				return nil, fmt.Errorf("can't convert leaf_const: %v", err)
+			}
+			leafConst[i] = v
+		}
+	}
+	numFeat := make([]int, numLeaves)
+	if raw, ok := params["num_features"]; ok && strings.TrimSpace(raw) != "" {
+		fields := strings.Fields(raw)
+		if len(fields) != numLeaves {
+			return nil, fmt.Errorf("num_features length %d != num_leaves %d", len(fields), numLeaves)
+		}
+		for i, f := range fields {
+			v, err := strconv.Atoi(f)
+			if err != nil || v < 0 {
+				return nil, fmt.Errorf("invalid num_features value %q", f)
+			}
+			numFeat[i] = v
+		}
+	}
+	total := 0
+	for _, n := range numFeat {
+		total += n
+	}
+	var featVals []uint32
+	var coeffVals []float64
+	if total > 0 {
+		raw, ok := params["leaf_features"]
+		if !ok {
+			return nil, fmt.Errorf("linear tree is missing leaf_features field")
+		}
+		fields := strings.Fields(raw)
+		if len(fields) != total {
+			return nil, fmt.Errorf("leaf_features length %d != total num_features %d", len(fields), total)
+		}
+		featVals = make([]uint32, total)
+		for i, f := range fields {
+			v, err := strconv.ParseUint(f, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("invalid leaf feature %q", f)
+			}
+			featVals[i] = uint32(v)
+		}
+		raw, ok = params["leaf_coeff"]
+		if !ok {
+			return nil, fmt.Errorf("linear tree is missing leaf_coeff field")
+		}
+		fields = strings.Fields(raw)
+		if len(fields) != total {
+			return nil, fmt.Errorf("leaf_coeff length %d != total num_features %d", len(fields), total)
+		}
+		coeffVals = make([]float64, total)
+		for i, f := range fields {
+			v, err := strconv.ParseFloat(f, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid leaf coefficient %q", f)
+			}
+			coeffVals[i] = v
+		}
+	}
+	leaves := make([]lgLinearLeaf, numLeaves)
+	pos := 0
+	for i := 0; i < numLeaves; i++ {
+		n := numFeat[i]
+		ll := lgLinearLeaf{constValue: leafConst[i]}
+		if n > 0 {
+			ll.features = append([]uint32(nil), featVals[pos:pos+n]...)
+			ll.coeffs = append([]float64(nil), coeffVals[pos:pos+n]...)
+		}
+		leaves[i] = ll
+		pos += n
+	}
+	return leaves, nil
 }
 
 func lgTreeFromReader(reader *bufio.Reader) (lgTree, error) {
@@ -127,8 +196,23 @@ func lgTreeFromReader(reader *bufio.Reader) (lgTree, error) {
 	}
 	t.leafValues = leafValues
 
+	if params.Contains("is_linear") {
+		v, err := params.ToInt("is_linear")
+		if err != nil {
+			return t, err
+		}
+		t.isLinear = v != 0
+	}
+	if t.isLinear {
+		leaves, err := parseLGLinearLeaves(params, numLeaves)
+		if err != nil {
+			return t, err
+		}
+		t.linearLeaves = leaves
+	}
+
 	if numLeaves == 1 {
-		// special case - constant value tree
+		// special case - constant value tree (or a 1-leaf linear tree)
 		return t, nil
 	}
 
@@ -298,10 +382,12 @@ func LGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 		return nil, err
 	}
 
-	if err := params.Compare("version", "v2"); err != nil {
-		if err := params.Compare("version", "v3"); err != nil {
-			return nil, err
-		}
+	versionStr, err := params.ToString("version")
+	if err != nil {
+		return nil, err
+	}
+	if !isSupportedLGVersion(versionStr) {
+		return nil, fmt.Errorf("unsupported lightgbm model version %q (supported: v2, v3, v4)", versionStr)
 	}
 	nClasses, err := params.ToInt("num_class")
 	if err != nil {
@@ -325,6 +411,7 @@ func LGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 		return nil, err
 	}
 	e.MaxFeatureIdx = maxFeatureIdx
+	e.nFeatures = maxFeatureIdx + 1
 
 	if params.Contains("average_output") {
 		e.name = "lightgbm.rf"
@@ -345,38 +432,10 @@ func LGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 		return nil, fmt.Errorf("wrong number of trees (%d) for number of class (%d)", nTrees, e.nRawOutputGroups)
 	}
 
-	var transform transformation.Transform
-	transform = &transformation.TransformRaw{e.nRawOutputGroups}
-	// NOTE: it seems that we don't nee to apply transformation to random forest models
-	// TODO: check it
-	if loadTransformation && !e.averageOutput {
-		objectiveStr, err := params.ToString("objective")
-		if err != nil {
-			return nil, err
-		}
-
-		if objectiveStr == "poisson" || objectiveStr == "gamma" || objectiveStr == "tweedie" {
-			transform = &transformation.TransformExponential{}
-		} else if !strings.HasPrefix(objectiveStr, "regression") { // no transformation for regression
-			objectiveStruct, err := lgObjectiveParse(objectiveStr)
-			if err != nil {
-				return nil, err
-			}
-			if objectiveStruct.name == "binary" && objectiveStruct.param == "sigmoid" {
-				if objectiveStruct.value != 1 {
-					return nil, fmt.Errorf("got sigmoid with value != 1 (got %d)", objectiveStruct.value)
-				}
-				transform = &transformation.TransformLogistic{}
-			} else if objectiveStruct.name == "multiclass" && objectiveStruct.param == "num_class" {
-				if objectiveStruct.value != e.nRawOutputGroups {
-					return nil, fmt.Errorf("got multiclass num_class != %d (got %d)", e.nRawOutputGroups, objectiveStruct.value)
-				}
-				transform = &transformation.TransformSoftmax{objectiveStruct.value}
-				// multiclass num_class:13
-			} else {
-				return nil, fmt.Errorf("unknown transformation function '%s'", objectiveStr)
-			}
-		}
+	objectiveStr := params["objective"]
+	transform, err := buildLGTransform(objectiveStr, e.nRawOutputGroups, e.averageOutput, loadTransformation)
+	if err != nil {
+		return nil, err
 	}
 
 	e.Trees = make([]lgTree, 0, nTrees)
@@ -406,25 +465,21 @@ func LGEnsembleFromFile(filename string, loadTransformation bool) (*Ensemble, er
 // 2. node with decision rule (contains field from `lgNodeJSON` structure)
 func unmarshalNode(raw []byte) (interface{}, error) {
 	node := &lgNodeJSON{}
-	err := json.Unmarshal(raw, node)
-	if err != nil {
+	if err := json.Unmarshal(raw, node); err != nil {
 		return nil, err
 	}
-
-	// dirty way to check that we really load a lgNodeJSON struct from raw data
-	if node.MissingType == "" {
-		// this is no tree node structure, then it should be map with "leaf_value" record
-		data := make(map[string]interface{})
-		err = json.Unmarshal(raw, &data)
-		if err != nil {
-			return nil, err
-		}
-		value, ok := data["leaf_value"].(float64)
-		if !ok {
-			return nil, fmt.Errorf("unknown tree")
-		}
-		return value, nil
+	if node.LeafValue != nil {
+		return &lgLeafJSON{
+			LeafValue:    *node.LeafValue,
+			LeafConst:    node.LeafConst,
+			LeafFeatures: node.LeafFeatures,
+			LeafCoeff:    node.LeafCoeff,
+		}, nil
 	}
+	if node.MissingType == "" {
+		node.MissingType = "None"
+	}
+	var err error
 	node.LeftChild, err = unmarshalNode(node.LeftChildRaw)
 	if err != nil {
 		return nil, err
@@ -434,6 +489,36 @@ func unmarshalNode(raw []byte) (interface{}, error) {
 		return nil, err
 	}
 	return node, nil
+}
+
+// appendJSONLeaf adds a leaf to t in traversal order, keeping linear-tree
+// fields aligned with the leaf index used by node references.
+func appendJSONLeaf(t *lgTree, leaf *lgLeafJSON) (uint32, error) {
+	if len(leaf.LeafFeatures) != len(leaf.LeafCoeff) {
+		return 0, fmt.Errorf("leaf_features length %d != leaf_coeff length %d", len(leaf.LeafFeatures), len(leaf.LeafCoeff))
+	}
+	idx := uint32(len(t.leafValues))
+	t.leafValues = append(t.leafValues, leaf.LeafValue)
+	hasLinear := leaf.LeafConst != nil || len(leaf.LeafFeatures) > 0 || len(leaf.LeafCoeff) > 0
+	if hasLinear && !t.isLinear {
+		t.isLinear = true
+		t.linearLeaves = make([]lgLinearLeaf, idx)
+		for i := uint32(0); i < idx; i++ {
+			t.linearLeaves[i] = lgLinearLeaf{constValue: t.leafValues[i]}
+		}
+	}
+	if t.isLinear {
+		ll := lgLinearLeaf{
+			constValue: leaf.LeafValue,
+			features:   leaf.LeafFeatures,
+			coeffs:     leaf.LeafCoeff,
+		}
+		if leaf.LeafConst != nil {
+			ll.constValue = *leaf.LeafConst
+		}
+		t.linearLeaves = append(t.linearLeaves, ll)
+	}
+	return idx, nil
 }
 
 // unmarshalTree unmarshal tree data from JSON raw data and convert it to `lgTree` structure
@@ -462,9 +547,11 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 		return t, err
 	}
 
-	if value, ok := treeJSON.Root.(float64); ok {
-		// special case - constant value tree
-		t.leafValues = append(t.leafValues, value)
+	if leaf, ok := treeJSON.Root.(*lgLeafJSON); ok {
+		// special case - constant value tree (or 1-leaf linear tree)
+		if _, err := appendJSONLeaf(&t, leaf); err != nil {
+			return t, err
+		}
 		return t, nil
 	}
 
@@ -483,15 +570,21 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 			return node, fmt.Errorf("unexpected Threshold type %T", nodeJSON.Threshold)
 		}
 		node = numericalNode(nodeJSON.SplitFeature, missingType, threshold, defaultType)
-		if value, ok := nodeJSON.LeftChild.(float64); ok {
+		if leaf, ok := nodeJSON.LeftChild.(*lgLeafJSON); ok {
+			idx, err := appendJSONLeaf(&t, leaf)
+			if err != nil {
+				return node, err
+			}
 			node.Flags |= leftLeaf
-			node.Left = uint32(len(t.leafValues))
-			t.leafValues = append(t.leafValues, value)
+			node.Left = idx
 		}
-		if value, ok := nodeJSON.RightChild.(float64); ok {
+		if leaf, ok := nodeJSON.RightChild.(*lgLeafJSON); ok {
+			idx, err := appendJSONLeaf(&t, leaf)
+			if err != nil {
+				return node, err
+			}
 			node.Flags |= rightLeaf
-			node.Right = uint32(len(t.leafValues))
-			t.leafValues = append(t.leafValues, value)
+			node.Right = idx
 		}
 		return node, nil
 	}
@@ -544,15 +637,21 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 		}
 
 		node = categoricalNode(nodeJSON.SplitFeature, missingType, catIdx, catType)
-		if value, ok := nodeJSON.LeftChild.(float64); ok {
+		if leaf, ok := nodeJSON.LeftChild.(*lgLeafJSON); ok {
+			idx, err := appendJSONLeaf(&t, leaf)
+			if err != nil {
+				return node, err
+			}
 			node.Flags |= leftLeaf
-			node.Left = uint32(len(t.leafValues))
-			t.leafValues = append(t.leafValues, value)
+			node.Left = idx
 		}
-		if value, ok := nodeJSON.RightChild.(float64); ok {
+		if leaf, ok := nodeJSON.RightChild.(*lgLeafJSON); ok {
+			idx, err := appendJSONLeaf(&t, leaf)
+			if err != nil {
+				return node, err
+			}
 			node.Flags |= rightLeaf
-			node.Right = uint32(len(t.leafValues))
-			t.leafValues = append(t.leafValues, value)
+			node.Right = idx
 		}
 		return node, nil
 	}
@@ -594,7 +693,7 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 		if node.Flags&leftLeaf == 0 {
 			if left, ok := stackData.nodeJSON.LeftChild.(*lgNodeJSON); ok {
 				stack = append(stack, StackData{&t.nodes[len(t.nodes)-1].Left, left})
-			} else if _, ok := stackData.nodeJSON.LeftChild.(float64); ok {
+			} else if _, ok := stackData.nodeJSON.LeftChild.(*lgLeafJSON); ok {
 			} else {
 				return t, fmt.Errorf("unexpected left child type %T", stackData.nodeJSON.LeftChild)
 			}
@@ -602,7 +701,7 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 		if node.Flags&rightLeaf == 0 {
 			if right, ok := stackData.nodeJSON.RightChild.(*lgNodeJSON); ok {
 				stack = append(stack, StackData{&t.nodes[len(t.nodes)-1].Right, right})
-			} else if _, ok := stackData.nodeJSON.RightChild.(float64); ok {
+			} else if _, ok := stackData.nodeJSON.RightChild.(*lgLeafJSON); ok {
 			} else {
 				return t, fmt.Errorf("unexpected right child type %T", stackData.nodeJSON.RightChild)
 			}
@@ -614,10 +713,6 @@ func unmarshalTree(raw []byte) (lgTree, error) {
 // LGEnsembleFromJSON reads LightGBM model from stream with JSON data
 func LGEnsembleFromJSON(reader io.Reader, loadTransformation bool) (*Ensemble, error) {
 	data := &lgEnsembleJSON{}
-
-	if loadTransformation {
-		return nil, fmt.Errorf("transformation functions are not supported for LightGBM models")
-	}
 
 	dec := json.NewDecoder(reader)
 
@@ -632,8 +727,8 @@ func LGEnsembleFromJSON(reader io.Reader, loadTransformation bool) (*Ensemble, e
 		return nil, fmt.Errorf("expected 'name' field = 'tree' (got: '%s')", data.Name)
 	}
 
-	if data.Version != "v2" {
-		return nil, fmt.Errorf("expected 'version' field = 'v2' (got: '%s')", data.Version)
+	if !isSupportedLGVersion(data.Version) {
+		return nil, fmt.Errorf("unsupported lightgbm model version '%s' (supported: v2, v3, v4)", data.Version)
 	}
 
 	if data.NumClasses != data.NumTreesPerIteration {
@@ -649,6 +744,15 @@ func LGEnsembleFromJSON(reader io.Reader, loadTransformation bool) (*Ensemble, e
 	}
 	e.nRawOutputGroups = data.NumClasses
 	e.MaxFeatureIdx = data.MaxFeatureIdx
+	e.nFeatures = data.MaxFeatureIdx + 1
+	if data.AverageOutput {
+		e.name = "lightgbm.rf"
+		e.averageOutput = true
+	}
+	transform, err := buildLGTransform(data.Objective, e.nRawOutputGroups, e.averageOutput, loadTransformation)
+	if err != nil {
+		return nil, err
+	}
 
 	nTrees := len(data.Trees)
 	if nTrees == 0 {
@@ -665,5 +769,5 @@ func LGEnsembleFromJSON(reader io.Reader, loadTransformation bool) (*Ensemble, e
 		}
 		e.Trees = append(e.Trees, tree)
 	}
-	return &Ensemble{e, &transformation.TransformRaw{e.nRawOutputGroups}}, nil
+	return &Ensemble{e, transform}, nil
 }

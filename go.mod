@@ -1,3 +1,3 @@
-module github.com/dmitryikh/leaves
+module github.com/llgoer/boostree
 
-go 1.12
+go 1.21

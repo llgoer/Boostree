@@ -267,7 +267,7 @@ func SoftmaxFloat64Slice(rawValues []float64, outputValues []float64, startIndex
 	}
 	if sum != 0.0 {
 		inv_sum := 1.0 / sum
-		for i := startIndex; i < startIndex + len(rawValues); i++ {
+		for i := startIndex; i < startIndex+len(rawValues); i++ {
 			outputValues[i] *= inv_sum
 		}
 	}

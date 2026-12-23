@@ -1,0 +1,2153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XGBoost 原理动画 · 很多棵小树一起把误差改小</title>
+<meta name="description" content="用交互式动画理解 XGBoost：加法模型、逐树修正、多树相加、分裂增益、缺失值路由与可加性解释。">
+<style>
+  :root{
+    --bg:#f6f4ee;
+    --ink:#1e293b;
+    --muted:#64748b;
+    --card:#fffdf8;
+    --line:#e5dfd2;
+    --teal:#0f766e;
+    --teal-2:#14b8a6;
+    --teal-soft:#ccfbf1;
+    --amber:#d97706;
+    --amber-soft:#fef3c7;
+    --rose:#be123c;
+    --rose-2:#e11d48;
+    --blue:#2563eb;
+    --indigo:#4338ca;
+    --indigo-soft:#e0e7ff;
+    --shadow:0 18px 50px rgba(30,41,59,.10);
+    --radius:20px;
+    --font:ui-sans-serif,system-ui,-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);font-family:var(--font);
+    line-height:1.7;-webkit-font-smoothing:antialiased;
+    background-image:
+      radial-gradient(circle at 12% 8%, rgba(20,184,166,.08), transparent 30%),
+      radial-gradient(circle at 88% 22%, rgba(217,119,6,.08), transparent 28%),
+      radial-gradient(circle at 50% 90%, rgba(99,102,241,.06), transparent 32%);
+  }
+  h1,h2,h3,p{margin-top:0}
+  a{color:var(--teal)}
+  code{font-family:var(--mono);font-size:.92em;background:#f1ede3;border-radius:6px;padding:.1em .4em}
+  svg text{font-family:inherit}
+
+  /* ---------- hero ---------- */
+  .hero{
+    position:relative;overflow:hidden;color:#f8fafc;
+    background:linear-gradient(135deg,#0b1220 0%,#0f2f2c 52%,#1b2438 100%);
+    padding:76px 24px 64px;
+  }
+  .hero::before,.hero::after{
+    content:"";position:absolute;border-radius:50%;filter:blur(70px);opacity:.45;pointer-events:none;
+  }
+  .hero::before{width:420px;height:420px;background:#0d9488;left:-120px;top:-160px;animation:drift 16s ease-in-out infinite alternate}
+  .hero::after{width:380px;height:380px;background:#d97706;right:-120px;bottom:-180px;animation:drift 20s ease-in-out infinite alternate-reverse}
+  @keyframes drift{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(40px,30px,0) scale(1.12)}}
+  .hero-inner{
+    position:relative;z-index:1;max-width:1080px;margin:0 auto;
+    display:grid;grid-template-columns:1.15fr .85fr;gap:48px;align-items:center;
+  }
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:8px;
+    font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--teal);font-weight:700;margin-bottom:14px;
+  }
+  .eyebrow.light{color:#5eead4}
+  .eyebrow::before{content:"";width:22px;height:2px;border-radius:2px;background:currentColor;opacity:.75}
+  .hero h1{
+    font-size:clamp(34px,5vw,58px);line-height:1.14;letter-spacing:-.03em;margin-bottom:18px;font-weight:800;
+  }
+  .hero p.lead{font-size:17px;color:#cbd5e1;max-width:560px;margin-bottom:28px}
+  .hero-cta{display:flex;gap:12px;flex-wrap:wrap}
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    border-radius:999px;padding:10px 20px;font-size:14px;font-weight:700;
+    border:1px solid transparent;cursor:pointer;text-decoration:none;
+    transition:transform .18s ease, box-shadow .18s ease, background .18s ease, border-color .18s ease;
+    font-family:inherit;
+  }
+  .btn:hover{transform:translateY(-2px)}
+  .btn:active{transform:translateY(0)}
+  .btn:focus-visible{outline:3px solid rgba(94,234,212,.65);outline-offset:2px}
+  .btn.primary{background:#f8fafc;color:#0f172a;box-shadow:0 10px 28px rgba(0,0,0,.25)}
+  .btn.primary:hover{box-shadow:0 14px 34px rgba(0,0,0,.32)}
+  .btn.ghost{background:rgba(255,255,255,.06);color:#e2e8f0;border-color:rgba(255,255,255,.22)}
+  .btn.ghost:hover{background:rgba(255,255,255,.12)}
+  .btn.small{padding:8px 14px;font-size:13px;background:#fff;color:var(--ink);border-color:var(--line);box-shadow:0 4px 12px rgba(30,41,59,.06)}
+  .btn.small:hover{border-color:#cbd5e1}
+  .btn.small.primary{background:var(--teal);color:#fff;border-color:var(--teal)}
+  .btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+
+  .hero-visual{
+    display:flex;align-items:center;justify-content:center;gap:10px;
+    padding:20px;border-radius:24px;
+    background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);
+    backdrop-filter:blur(8px);
+  }
+  .mini-tree{
+    width:96px;padding:10px 8px 8px;border-radius:16px;
+    background:rgba(15,23,42,.55);border:1px solid rgba(255,255,255,.12);
+    text-align:center;opacity:0;transform:translateY(16px);
+    animation:riseIn .7s cubic-bezier(.2,.8,.2,1) forwards;
+  }
+  .mini-tree:nth-child(1){animation-delay:.15s}
+  .mini-tree:nth-child(2){animation-delay:.35s}
+  .mini-tree:nth-child(3){animation-delay:.55s}
+  .mini-tree svg{width:100%;height:auto;display:block}
+  .mini-tree .edge{stroke:rgba(148,163,184,.55);stroke-width:2;fill:none}
+  .mini-tree .leaf{fill:#5eead4;animation:leafBlink 2.4s ease-in-out infinite}
+  .mini-tree:nth-child(2) .leaf{animation-delay:.5s}
+  .mini-tree:nth-child(3) .leaf{animation-delay:1s}
+  .mini-tree .node{fill:#fbbf24}
+  .mini-tree span{display:block;margin-top:4px;font-family:var(--mono);font-size:12px;color:#99f6e4}
+  .hero-sum{
+    font-family:var(--mono);font-size:22px;font-weight:700;color:#fde68a;
+    padding:0 4px;animation:glow 2.6s ease-in-out infinite;
+  }
+  @keyframes riseIn{to{opacity:1;transform:none}}
+  @keyframes leafBlink{0%,100%{opacity:.45}50%{opacity:1}}
+  @keyframes glow{0%,100%{text-shadow:0 0 0 rgba(253,230,138,0)}50%{text-shadow:0 0 18px rgba(253,230,138,.75)}}
+
+  /* ---------- nav ---------- */
+  .topnav{
+    position:sticky;top:0;z-index:50;
+    background:rgba(246,244,238,.86);backdrop-filter:blur(12px);
+    border-bottom:1px solid rgba(226,221,210,.8);
+  }
+  .nav-inner{
+    max-width:1080px;margin:0 auto;padding:10px 20px;
+    display:flex;align-items:center;gap:18px;
+  }
+  .nav-brand{font-weight:800;font-size:14px;color:var(--ink);text-decoration:none;letter-spacing:-.01em;white-space:nowrap}
+  .nav-brand em{color:var(--teal);font-style:normal}
+  .nav-links{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;flex:1 1 auto;min-width:0}
+  .nav-links::-webkit-scrollbar{display:none}
+  .nav-links a{
+    padding:6px 10px;border-radius:999px;font-size:13px;color:var(--muted);text-decoration:none;white-space:nowrap;
+    transition:background .18s ease,color .18s ease;
+  }
+  .nav-links a:hover{background:#ece7db;color:var(--ink)}
+  .lang-switch{
+    display:inline-flex;align-items:center;gap:2px;margin-left:auto;flex:0 0 auto;
+    border:1px solid var(--line);border-radius:999px;background:#fff;padding:2px;
+  }
+  .lang-switch button{
+    border:0;background:transparent;color:var(--muted);font-family:inherit;
+    font-size:12px;font-weight:700;line-height:1.2;padding:5px 9px;border-radius:999px;
+    cursor:pointer;transition:background .18s ease,color .18s ease;
+  }
+  .lang-switch button:hover{color:var(--ink)}
+  .lang-switch button:focus-visible{outline:2px solid rgba(15,118,110,.5);outline-offset:1px}
+  .lang-switch button[aria-pressed="true"]{background:var(--teal);color:#fff}
+
+  /* ---------- layout ---------- */
+  .wrap{max-width:1080px;margin:0 auto;padding:56px 20px 80px}
+  .section{margin-bottom:86px;scroll-margin-top:74px}
+  .section-head{max-width:860px;margin-bottom:24px}
+  .section-head h2{font-size:clamp(24px,3.4vw,36px);letter-spacing:-.025em;line-height:1.25;margin-bottom:12px;font-weight:800}
+  .section-head p{color:var(--muted);font-size:16px;margin-bottom:0}
+  .section-head p + p{margin-top:10px}
+
+  .reveal{opacity:0;transform:translateY(22px);transition:opacity .7s ease, transform .7s cubic-bezier(.2,.8,.2,1)}
+  .reveal.in{opacity:1;transform:none}
+
+  .demo-card{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  .demo-head{
+    display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+    padding:16px 20px;border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg,#fffefb,#faf7ef);
+  }
+  .demo-head h3{font-size:15px;margin:0;font-weight:800}
+  .demo-head .hint{font-size:12.5px;color:var(--muted)}
+  .demo-body{padding:18px 20px 20px}
+  .demo-controls{
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    padding:14px 20px;border-top:1px solid var(--line);background:#fbf8f1;
+  }
+  .ctl-group{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+  .ctl-group label{white-space:nowrap}
+  input[type=range]{
+    appearance:none;-webkit-appearance:none;height:4px;border-radius:999px;
+    background:#ddd5c5;outline:none;width:120px;cursor:pointer;
+  }
+  input[type=range]::-webkit-slider-thumb{
+    appearance:none;-webkit-appearance:none;width:16px;height:16px;border-radius:50%;
+    background:var(--teal);border:3px solid #fff;box-shadow:0 2px 8px rgba(15,118,110,.35);cursor:pointer;
+  }
+  input[type=range]::-moz-range-thumb{
+    width:14px;height:14px;border-radius:50%;background:var(--teal);border:3px solid #fff;cursor:pointer;
+  }
+  select{
+    font-family:inherit;font-size:13px;border:1px solid var(--line);border-radius:10px;
+    padding:6px 8px;background:#fff;color:var(--ink);cursor:pointer;
+  }
+  .stat{display:flex;align-items:baseline;gap:6px;font-size:13px;color:var(--muted)}
+  .stat b{font-family:var(--mono);color:var(--ink);font-size:14px;font-variant-numeric:tabular-nums}
+  .ctl-group b{font-family:var(--mono);color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums;min-width:32px;text-align:right}
+  .progress-track{height:5px;border-radius:999px;background:#e9e3d7;overflow:hidden;margin:0 20px 14px}
+  .progress-fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--teal-2),var(--teal));transition:width .4s ease}
+  .legend{display:flex;gap:16px;font-size:12px;color:var(--muted);padding:0 20px 8px;flex-wrap:wrap}
+  .legend > span{display:inline-flex;align-items:center;gap:6px}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+  .d-amber{background:var(--amber)}
+  .d-teal{background:var(--teal)}
+  .d-rose{background:var(--rose-2)}
+  .line-key{width:16px;height:3px;border-radius:2px;display:inline-block;background:var(--teal)}
+
+  /* ---------- boost canvas ---------- */
+  .chart-wrap{position:relative;height:340px;padding:0 14px}
+  .chart-wrap canvas{width:100%;height:100%;display:block}
+  .note-strip{
+    margin:0 20px 12px;padding:9px 12px;border-radius:10px;background:#f2f7f5;
+    border:1px solid #d5ebe5;color:#0f5f58;font-size:13px;
+  }
+  @media (max-width:720px){
+    .chart-wrap{height:280px;padding:0 6px}
+  }
+
+  /* ---------- predict demo ---------- */
+  .pred-layout{display:grid;grid-template-columns:minmax(0,1fr) 270px;gap:18px;align-items:start}
+  .tree-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  .tree-card{
+    border:1px solid var(--line);border-radius:14px;background:#fffefb;padding:10px 8px 8px;
+    transition:border-color .25s ease, box-shadow .25s ease, transform .25s ease;
+  }
+  .tree-card.active{border-color:#f0c36d;box-shadow:0 8px 26px rgba(217,119,6,.16);transform:translateY(-2px)}
+  .tree-card.done{border-color:#b9e4dc;background:#f7fdfb}
+  .tree-head{display:flex;align-items:center;justify-content:space-between;padding:0 4px 6px;font-size:12.5px;font-weight:700;color:var(--muted)}
+  .tree-value{
+    font-family:var(--mono);color:var(--teal);font-size:13px;
+    opacity:.35;transform:translateY(3px);transition:opacity .3s ease, transform .3s ease;
+  }
+  .tree-value.show{opacity:1;transform:none}
+  .tree-svg{width:100%;height:auto;display:block}
+  .tree-svg .edge{stroke:#d6cfc0;stroke-width:2;transition:stroke .3s ease, stroke-width .3s ease}
+  .tree-svg .edge.path-on{stroke:#d97706;stroke-width:3.2}
+  .tree-svg .node rect{fill:#eef2ff;stroke:#c7d2fe;stroke-width:1.2;transition:fill .25s ease, stroke .25s ease;transform-box:fill-box;transform-origin:center}
+  .tree-svg .node text{font-size:10.5px;font-weight:700;fill:#3730a3;text-anchor:middle}
+  .tree-svg .node.leaf rect{fill:#ecfdf5;stroke:#a7f3d0}
+  .tree-svg .node.leaf text{fill:#0f766e}
+  .tree-svg .node.path-on rect{stroke:#d97706;stroke-width:2}
+  .tree-svg .node.leaf.path-on rect{fill:#fef3c7;stroke:#d97706}
+  .tree-svg .node.leaf.path-on text{fill:#b45309}
+  .tree-svg .node.hit rect{animation:leafPop .55s ease}
+  @keyframes leafPop{0%{transform:scale(1)}45%{transform:scale(1.16)}100%{transform:scale(1)}}
+  .tree-svg .token{fill:#d97706;stroke:#fff;stroke-width:2;opacity:0;transition:opacity .2s ease;filter:drop-shadow(0 0 6px rgba(217,119,6,.85))}
+
+  .scoreboard{
+    border:1px solid var(--line);border-radius:14px;background:#fbfaf5;padding:14px;
+    display:flex;flex-direction:column;gap:7px;
+  }
+  .score-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted);padding:5px 7px;border-radius:8px;transition:background .3s ease,color .3s ease}
+  .score-row b{font-family:var(--mono);font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums}
+  .score-row.revealed{background:#eefaf7;color:#0f5f58}
+  .score-row.revealed b{color:var(--teal)}
+  .score-total{
+    display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:2px;padding:9px 7px;
+    border-top:1px solid var(--line);font-size:13.5px;font-weight:800;color:var(--ink);
+  }
+  .score-total b{font-family:var(--mono);font-size:16px;color:var(--teal);font-variant-numeric:tabular-nums}
+  .prob-line{font-size:13px;color:var(--muted);display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;padding:0 7px}
+  .prob-line b{font-family:var(--mono);font-size:15px;color:var(--amber);font-variant-numeric:tabular-nums}
+  .prob-line b.pulse{animation:numPulse .7s ease}
+  @keyframes numPulse{0%{transform:scale(1)}45%{transform:scale(1.22);text-shadow:0 0 14px rgba(217,119,6,.5)}100%{transform:scale(1)}}
+  #sigmoidChart{width:100%;height:auto;display:block;margin-top:4px}
+  .sig-axis{stroke:#cbd5e1;stroke-width:1.2}
+  .sig-grid{stroke:#e2e8f0;stroke-width:1;stroke-dasharray:3 4}
+  .sig-path{fill:none;stroke:#0f766e;stroke-width:2.2}
+  .sig-marker{fill:#d97706;stroke:#fff;stroke-width:2;filter:drop-shadow(0 0 5px rgba(217,119,6,.65))}
+
+  /* ---------- split demo ---------- */
+  .split-layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(250px,.65fr);gap:18px;align-items:start}
+  .split-chart{border:1px solid var(--line);border-radius:14px;background:#fffefb;padding:6px}
+  #splitSvg{width:100%;height:auto;display:block}
+  #splitSvg .group-left{fill:rgba(15,118,110,.075);stroke:rgba(15,118,110,.22);stroke-width:1;stroke-dasharray:4 4}
+  #splitSvg .group-right{fill:rgba(217,119,6,.075);stroke:rgba(217,119,6,.25);stroke-width:1;stroke-dasharray:4 4}
+  #splitSvg .group-label{font-size:11.5px;font-weight:800;fill:#0f766e;text-anchor:middle}
+  #splitSvg .group-label.right{fill:#b45309}
+  #splitSvg .baseline{stroke:#cbd5e1;stroke-width:1.4}
+  #splitSvg .bar-val{font-size:12px;font-weight:800}
+  #splitSvg .bar-val.pos{fill:var(--rose)}
+  #splitSvg .bar-val.neg{fill:var(--blue)}
+  #splitSvg .sample-name{font-size:11px;font-weight:700;fill:#475569}
+  #splitSvg .sample-h{font-size:10px;fill:#94a3b8;font-family:var(--mono)}
+  #splitSvg .threshold-group{transition:transform .45s cubic-bezier(.2,.8,.2,1)}
+  #splitSvg .threshold-line{stroke:#d97706;stroke-width:2;stroke-dasharray:5 5}
+  #splitSvg .threshold-group.best .threshold-line{stroke:#0f766e;stroke-width:2.6}
+  #splitSvg .threshold-label{font-size:11px;font-weight:800;fill:#b45309;font-family:var(--mono)}
+  #splitSvg .threshold-group.best .threshold-label{fill:#0f766e}
+
+  .split-side{display:flex;flex-direction:column;gap:12px}
+  .side-card{border:1px solid var(--line);border-radius:14px;background:#fbfaf6;padding:12px 13px}
+  .gain-head{display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--muted);margin-bottom:6px}
+  .gain-head b{font-family:var(--mono);font-size:16px;color:var(--teal);font-variant-numeric:tabular-nums}
+  .gain-meter{height:9px;border-radius:999px;background:#e9e3d7;overflow:hidden}
+  .gain-fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#2dd4bf,#0f766e);transition:width .35s ease, background .35s ease}
+  .gain-fill.negative{background:linear-gradient(90deg,#fda4af,#e11d48)}
+  .gain-status{font-size:12px;margin-top:7px;color:var(--teal);font-weight:700}
+  .gain-status.bad{color:var(--rose)}
+  .formula-box{font-family:var(--mono);font-size:11.5px;line-height:1.75;color:#334155}
+  .formula-title{font-family:var(--font);font-weight:800;font-size:12.5px;color:var(--ink);margin-bottom:5px}
+  .fline{border-radius:6px;padding:2px 4px;word-break:break-word}
+  .fline.hl{background:#ecfdf5;color:#0f5f58;font-weight:700}
+  .split-chips{display:flex;gap:8px;flex-wrap:wrap}
+  .split-chip{
+    font-family:var(--font);font-size:12.5px;border:1px solid var(--line);background:#fff;color:var(--muted);
+    padding:6px 10px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;
+    transition:border-color .2s ease,background .2s ease,color .2s ease,transform .2s ease;
+  }
+  .split-chip:hover{transform:translateY(-1px);border-color:#cbd5e1}
+  .split-chip b{font-family:var(--mono);color:var(--ink)}
+  .split-chip.active{border-color:#f0c36d;background:#fff8ea;color:#92400e}
+  .split-chip.best{border-color:#5eead4;background:#ecfdf5;color:#0f5f58}
+  .split-chip.best b{color:var(--teal)}
+  .split-chip span{font-size:11px}
+  .slider-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--muted);margin-top:7px}
+  .slider-row label{display:flex;align-items:center;gap:8px}
+  .slider-row b{font-family:var(--mono);color:var(--ink);min-width:34px;text-align:right}
+  .slider-row input[type=range]{width:130px}
+
+  /* ---------- missing demo ---------- */
+  .missing-layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:18px;align-items:start}
+  .missing-stage{border:1px solid var(--line);border-radius:14px;background:#fffefb;padding:8px}
+  #missingSvg{width:100%;height:auto;display:block}
+  #missingSvg .edge{stroke:#d6cfc0;stroke-width:2;transition:stroke .35s ease,stroke-width .35s ease}
+  #missingSvg .edge.on{stroke:#d97706;stroke-width:3.4}
+  #missingSvg .node rect{fill:#eef2ff;stroke:#c7d2fe;stroke-width:1.3;transition:fill .3s ease,stroke .3s ease}
+  #missingSvg .node text{font-size:12px;font-weight:800;fill:#3730a3;text-anchor:middle}
+  #missingSvg .node.leaf rect{fill:#ecfdf5;stroke:#a7f3d0}
+  #missingSvg .node.leaf text{fill:#0f766e}
+  #missingSvg .node.leaf.on rect{fill:#fef3c7;stroke:#d97706}
+  #missingSvg .node.leaf.on text{fill:#b45309}
+  #missingSvg .default-note{font-size:10.5px;font-weight:700;fill:#b45309}
+  #missingSvg .token{fill:#d97706;stroke:#fff;stroke-width:2;filter:drop-shadow(0 0 6px rgba(217,119,6,.75));transition:transform .55s cubic-bezier(.2,.8,.2,1)}
+  .missing-controls{display:flex;flex-direction:column;gap:12px}
+  .m-ctl{border:1px solid var(--line);border-radius:12px;background:#fbfaf6;padding:12px}
+  .m-ctl .slider-row{margin-top:0}
+  .switch{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;user-select:none;margin-top:10px}
+  .switch input{width:16px;height:16px;accent-color:var(--amber);cursor:pointer}
+  .missing-result{
+    border-radius:12px;padding:11px 13px;background:#f2f7f5;border:1px solid #d5ebe5;
+    color:#0f5f58;font-size:13px;min-height:66px;
+  }
+  .missing-result b{font-family:var(--mono)}
+  .train-compare{border:1px dashed var(--line);border-radius:12px;background:#fffaf0;padding:12px 13px}
+  .compare-title{font-size:12.5px;font-weight:800;color:#92400e;margin-bottom:8px}
+  .compare-row{display:grid;grid-template-columns:76px 1fr 82px;align-items:center;gap:10px;font-size:12px;color:var(--muted);margin-top:7px}
+  .compare-row b{font-family:var(--mono);text-align:right;color:var(--ink)}
+  .cmp-bar{height:9px;border-radius:999px;background:#efe9dc;overflow:hidden}
+  .cmp-bar i{display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#2dd4bf,#0f766e);transition:width 1.1s cubic-bezier(.2,.8,.2,1)}
+  .compare-row:nth-child(3) .cmp-bar i{background:linear-gradient(90deg,#fcd34d,#d97706)}
+  .train-compare.show .cmp-bar i{width:var(--w)}
+  .compare-note{font-size:11.5px;color:#b45309;margin-top:9px;font-weight:700}
+
+  /* ---------- shap ---------- */
+  .shap-demo{border:1px solid var(--line);border-radius:14px;background:#fbfaf6;padding:18px}
+  .shap-rows{display:flex;flex-direction:column;gap:10px}
+  .shap-row{display:grid;grid-template-columns:110px 1fr 64px;align-items:center;gap:12px;font-size:13px}
+  .shap-name{color:var(--muted);font-weight:600}
+  .shap-val{font-family:var(--mono);font-size:12.5px;text-align:right;font-weight:700}
+  .shap-val.pos{color:var(--teal)}
+  .shap-val.neg{color:var(--rose)}
+  .shap-track{
+    position:relative;height:18px;border-radius:6px;
+    background:linear-gradient(to right, transparent calc(50% - 1px), #d6d0c3 50%, transparent calc(50% + 1px));
+  }
+  .shap-track i{
+    position:absolute;top:3px;height:12px;border-radius:6px;width:var(--w);
+    transform:scaleX(0);transition:transform .95s cubic-bezier(.2,.8,.2,1);
+    transition-delay:calc(var(--i) * 130ms);
+  }
+  .shap-track i.pos{left:50%;transform-origin:left center;background:linear-gradient(90deg,#2dd4bf,#0f766e)}
+  .shap-track i.neg{right:50%;transform-origin:right center;background:linear-gradient(270deg,#fb7185,#be123c)}
+  .shap-track i.bias{background:linear-gradient(270deg,#cbd5e1,#94a3b8)}
+  .shap-demo.show .shap-track i{transform:scaleX(1)}
+  .shap-eq{
+    margin-top:16px;padding-top:14px;border-top:1px dashed var(--line);
+    font-family:var(--mono);font-size:13px;color:#475569;line-height:1.9;
+  }
+  .shap-eq b{color:var(--teal)}
+  .shap-note{font-size:12px;color:var(--muted);margin-top:8px}
+
+  /* ---------- summary ---------- */
+  .summary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+  .sum-card{border:1px solid var(--line);border-radius:16px;background:var(--card);padding:16px 16px 14px;box-shadow:0 8px 24px rgba(30,41,59,.05)}
+  .sum-card .num{font-family:var(--mono);font-size:12px;color:var(--teal);font-weight:800;letter-spacing:.08em}
+  .sum-card h3{font-size:15px;margin:6px 0 6px;font-weight:800}
+  .sum-card p{font-size:13px;color:var(--muted);margin:0}
+  .footer{
+    border-top:1px solid var(--line);padding:28px 20px 44px;text-align:center;color:var(--muted);font-size:13px;
+  }
+  .footer a{color:var(--teal);font-weight:700;text-decoration:none}
+  .footer a:hover{text-decoration:underline}
+
+  @media (max-width:920px){
+    .hero-inner{grid-template-columns:1fr;gap:30px}
+    .hero-visual{max-width:420px;margin:0 auto}
+    .pred-layout{grid-template-columns:1fr}
+    .split-layout{grid-template-columns:1fr}
+    .missing-layout{grid-template-columns:1fr}
+    .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+  @media (max-width:640px){
+    .nav-inner{gap:8px;padding-left:14px;padding-right:14px}
+    .nav-brand{font-size:13px}
+    .nav-links a{padding-left:7px;padding-right:7px}
+    .lang-switch button{padding:5px 8px}
+    .hero{padding:54px 18px 48px}
+    .wrap{padding:40px 16px 64px}
+    .tree-row{grid-template-columns:1fr}
+    .summary-grid{grid-template-columns:1fr}
+    .demo-head,.demo-body,.demo-controls{padding-left:14px;padding-right:14px}
+    .progress-track,.legend,.note-strip{margin-left:14px;margin-right:14px}
+    .legend{padding-left:14px;padding-right:14px}
+    .shap-row{grid-template-columns:86px 1fr 52px;gap:8px}
+    .shap-row{font-size:12px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    html{scroll-behavior:auto}
+    *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
+    .reveal{opacity:1;transform:none}
+  }
+</style>
+</head>
+<body id="top">
+
+<header class="hero">
+  <div class="hero-inner">
+    <div class="hero-copy">
+      <span class="eyebrow light" data-i18n="hero.eyebrow">XGBoost · 交互式原理演示</span>
+      <h1 data-i18n-html="hero.title">很多棵小树，<br>一起把误差改小。</h1>
+      <p class="lead" data-i18n="hero.lead">不用先啃论文。下面的动画会带你看见：加法模型怎样逐轮修正残差、一棵树怎样挑分裂、缺失值怎样走默认方向，以及一次预测的分数怎样拆成特征贡献。</p>
+      <div class="hero-cta">
+        <a class="btn primary" href="#boost" data-i18n="hero.cta1">开始看动画</a>
+        <a class="btn ghost" href="xgboost_algorithm_intro.md" data-i18n="hero.cta2">阅读文字版</a>
+      </div>
+    </div>
+    <div class="hero-visual" aria-hidden="true">
+      <div class="mini-tree">
+        <svg viewBox="0 0 90 70">
+          <path class="edge" d="M45 15 L22 36 M45 15 L68 36 M22 36 L12 56 M22 36 L32 56 M68 36 L58 56 M68 36 L78 56"/>
+          <circle class="node" cx="45" cy="15" r="4"/>
+          <circle class="node" cx="22" cy="36" r="3.5"/>
+          <circle class="node" cx="68" cy="36" r="3.5"/>
+          <circle class="leaf" cx="12" cy="56" r="3.5"/>
+          <circle class="leaf" cx="32" cy="56" r="3.5"/>
+          <circle class="leaf" cx="58" cy="56" r="3.5"/>
+          <circle class="leaf" cx="78" cy="56" r="3.5"/>
+        </svg>
+        <span>f₁(x)</span>
+      </div>
+      <div class="mini-tree">
+        <svg viewBox="0 0 90 70">
+          <path class="edge" d="M45 15 L22 36 M45 15 L68 36 M22 36 L12 56 M22 36 L32 56 M68 36 L58 56 M68 36 L78 56"/>
+          <circle class="node" cx="45" cy="15" r="4"/>
+          <circle class="node" cx="22" cy="36" r="3.5"/>
+          <circle class="node" cx="68" cy="36" r="3.5"/>
+          <circle class="leaf" cx="12" cy="56" r="3.5"/>
+          <circle class="leaf" cx="32" cy="56" r="3.5"/>
+          <circle class="leaf" cx="58" cy="56" r="3.5"/>
+          <circle class="leaf" cx="78" cy="56" r="3.5"/>
+        </svg>
+        <span>f₂(x)</span>
+      </div>
+      <div class="mini-tree">
+        <svg viewBox="0 0 90 70">
+          <path class="edge" d="M45 15 L22 36 M45 15 L68 36 M22 36 L12 56 M22 36 L32 56 M68 36 L58 56 M68 36 L78 56"/>
+          <circle class="node" cx="45" cy="15" r="4"/>
+          <circle class="node" cx="22" cy="36" r="3.5"/>
+          <circle class="node" cx="68" cy="36" r="3.5"/>
+          <circle class="leaf" cx="12" cy="56" r="3.5"/>
+          <circle class="leaf" cx="32" cy="56" r="3.5"/>
+          <circle class="leaf" cx="58" cy="56" r="3.5"/>
+          <circle class="leaf" cx="78" cy="56" r="3.5"/>
+        </svg>
+        <span>f₃(x)</span>
+      </div>
+      <div class="hero-sum">Σ → ŷ</div>
+    </div>
+  </div>
+</header>
+
+<nav class="topnav" aria-label="章节导航" data-i18n-aria="nav.aria">
+  <div class="nav-inner">
+    <a class="nav-brand" href="#top" data-i18n-html="nav.brand">XGBoost <em>动画</em></a>
+    <div class="nav-links">
+      <a href="#boost" data-i18n="nav.boost">01 逐树修正</a>
+      <a href="#predict" data-i18n="nav.predict">02 多树相加</a>
+      <a href="#split" data-i18n="nav.split">03 分裂增益</a>
+      <a href="#missing" data-i18n="nav.missing">04 缺失值</a>
+      <a href="#shap" data-i18n="nav.shap">05 分数拆解</a>
+    </div>
+    <div class="lang-switch" role="group" aria-label="Language" data-i18n-aria="nav.langAria">
+      <button type="button" data-lang="zh" aria-pressed="true">中文</button>
+      <button type="button" data-lang="en" aria-pressed="false">EN</button>
+    </div>
+  </div>
+</nav>
+
+<main class="wrap">
+
+  <!-- ================= 01 逐树修正 ================= -->
+  <section class="section reveal" id="boost">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="boost.eyebrow">01 · 加法模型与梯度提升</span>
+      <h2 data-i18n="boost.title">先画一条很糙的线，再一轮一轮补误差</h2>
+      <p data-i18n="boost.p1">XGBoost 的预测是一堆小树的输出相加。每一轮新树只做一件事：看当前预测还差多少（残差 / 梯度），然后朝减少误差的方向迈一小步。</p>
+      <p data-i18n="boost.p2">下面是一个真实计算出来的 1D 回归示例：橙色点是数据，绿色阶梯线是当前预测，红色虚线是还没被修正的残差。点“播放”，看新树怎样一轮轮把阶梯线推近数据。</p>
+    </div>
+
+    <div class="demo-card">
+      <div class="demo-head">
+        <h3 data-i18n="boost.demoTitle">逐轮提升：残差怎样被一棵棵小树吃掉</h3>
+        <div class="hint" data-i18n="boost.hint">每棵树的贡献都会乘以学习率 η</div>
+      </div>
+      <div class="legend">
+        <span><i class="dot d-amber"></i><span data-i18n="boost.legendReal">真实值</span></span>
+        <span><i class="line-key"></i><span data-i18n="boost.legendPred">当前预测</span></span>
+        <span><i class="dot d-rose"></i><span data-i18n="boost.legendResidual">残差</span></span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="boostCanvas" aria-label="一维回归的梯度提升动画" data-i18n-aria="boost.canvasAria"></canvas>
+      </div>
+      <div class="progress-track" aria-hidden="true"><div class="progress-fill" id="boostProgress"></div></div>
+      <div class="note-strip" id="boostNote" data-i18n="boost.noteInitial">初始预测：用所有样本的均值作为起点（对应 base_score）。</div>
+      <div class="demo-controls">
+        <button type="button" class="btn small primary" id="boostPlay" data-i18n="boost.play">▶ 播放</button>
+        <button type="button" class="btn small" id="boostStep" data-i18n="boost.step">单步 +1 轮</button>
+        <button type="button" class="btn small" id="boostReset" data-i18n="boost.reset">重置</button>
+        <div class="ctl-group">
+          <label for="boostEta" data-i18n="boost.etaLabel">学习率 η</label>
+          <input type="range" id="boostEta" min="0.05" max="1" step="0.05" value="0.35">
+          <b id="boostEtaVal">0.35</b>
+        </div>
+        <div class="ctl-group">
+          <label for="boostDepth" data-i18n="boost.depthLabel">树深度</label>
+          <select id="boostDepth">
+            <option value="1" data-i18n="boost.depth1">1（2 片叶子）</option>
+            <option value="2" selected data-i18n="boost.depth2">2（4 片叶子）</option>
+            <option value="3" data-i18n="boost.depth3">3（8 片叶子）</option>
+          </select>
+        </div>
+        <div class="stat"><span data-i18n="boost.round">轮次</span><b id="boostRound">0 / 16</b></div>
+        <div class="stat"><span data-i18n="boost.mse">训练 MSE</span><b id="boostMse">—</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 02 多树相加 ================= -->
+  <section class="section reveal" id="predict">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="predict.eyebrow">02 · 预测过程</span>
+      <h2 data-i18n="predict.title">预测就是把样本送进每棵树，再把叶子分数加起来</h2>
+      <p data-i18n-html="predict.p1">模型文件里保存的不是“类别”，而是一棵棵树的判断条件和叶子分数。给定样本 <code>x₁ = 0.72, x₂ = 0.35</code>，每棵树从根节点一路比较到一片叶子，所有叶子分数相加得到 margin，最后再过一次目标函数变换。</p>
+      <p data-i18n-html="predict.p2">这里以二分类 <code>binary:logistic</code> 为例：<code>base_score</code> 先转换到 margin 空间（0.5 → 0），三棵树相加得到 margin，再经过 sigmoid 变成概率。</p>
+    </div>
+
+    <div class="demo-card" id="predictDemo">
+      <div class="demo-head">
+        <h3 data-i18n="predict.demoTitle">三棵小树怎样合起来给出一个概率</h3>
+        <div class="hint" data-i18n="predict.sampleHint">样本：x₁ = 0.72，x₂ = 0.35</div>
+      </div>
+      <div class="demo-body">
+        <div class="pred-layout">
+          <div class="tree-row" id="treeRow"></div>
+          <aside class="scoreboard" aria-label="分数累加面板" data-i18n-aria="predict.scoreAria">
+            <div class="score-row base"><span data-i18n="predict.base">base_score（转 margin）</span><b>0.00</b></div>
+            <div class="score-row" data-tree-score="0"><span data-i18n="predict.tree1Leaf">树 1 的叶子</span><b>—</b></div>
+            <div class="score-row" data-tree-score="1"><span data-i18n="predict.tree2Leaf">树 2 的叶子</span><b>—</b></div>
+            <div class="score-row" data-tree-score="2"><span data-i18n="predict.tree3Leaf">树 3 的叶子</span><b>—</b></div>
+            <div class="score-total"><span data-i18n="predict.marginTotal">margin = 全部相加</span><b id="scoreMargin">0.00</b></div>
+            <svg id="sigmoidChart" viewBox="0 0 240 110" aria-hidden="true"></svg>
+            <div class="prob-line">sigmoid(margin) = <b id="scoreProb">0.500</b></div>
+          </aside>
+        </div>
+      </div>
+      <div class="demo-controls">
+        <button type="button" class="btn small primary" id="predReplay" data-i18n="predict.replay">▶ 播放预测过程</button>
+        <span class="hint" data-i18n-html="predict.hint">先比较特征阈值，再取叶子分数；严格 <code>&lt;</code> 走左，否则走右。</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 03 分裂增益 ================= -->
+  <section class="section reveal" id="split">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="split.eyebrow">03 · 树怎样选分裂</span>
+      <h2 data-i18n="split.title">不是看熵或基尼，而是看“分裂后收益增加多少”</h2>
+      <p data-i18n-html="split.p1">假设当前节点里有 4 个样本，它们的梯度 <code>g</code> 和二阶导 <code>h</code> 已经算好。把样本按某个特征排序后，一共有 3 个候选切分点。每切一次，都算一次增益：</p>
+      <p style="font-family:var(--mono);font-size:14px;background:#f1ede3;border-radius:10px;padding:10px 14px;color:#334155;overflow-x:auto">
+        Gain = ½ [ G<sub>L</sub>²/(H<sub>L</sub>+λ) + G<sub>R</sub>²/(H<sub>R</sub>+λ) − G²/(H+λ) ] − γ
+      </p>
+      <p data-i18n="split.p3">点“扫描候选分裂”，看 3 个切分点被逐个比较；拖动 γ 和 λ，观察门槛费和正则化怎样改变分裂决策。</p>
+    </div>
+
+    <div class="demo-card">
+      <div class="demo-head">
+        <h3 data-i18n="split.demoTitle">4 个样本的候选分裂：谁带来的 Gain 最大？</h3>
+        <div class="hint" data-i18n="split.hint">蓝色柱 = 负梯度，红色柱 = 正梯度</div>
+      </div>
+      <div class="demo-body">
+        <div class="split-layout">
+          <div class="split-chart">
+            <svg id="splitSvg" viewBox="0 0 600 236" aria-label="候选分裂增益可视化" data-i18n-aria="split.svgAria"></svg>
+          </div>
+          <div class="split-side">
+            <div class="side-card">
+              <div class="gain-head"><span data-i18n="split.gainLabel">当前候选的 Gain</span><b id="gainBig">0.563</b></div>
+              <div class="gain-meter"><div class="gain-fill" id="gainFill"></div></div>
+              <div class="gain-status" id="gainStatus" data-i18n="split.canSplit">可以分裂</div>
+            </div>
+            <div class="side-card">
+              <div class="slider-row">
+                <label for="gammaRange" data-i18n="split.gammaLabel">γ 叶子门槛</label>
+                <input type="range" id="gammaRange" min="0" max="0.8" step="0.05" value="0">
+                <b id="gammaVal">0.00</b>
+              </div>
+              <div class="slider-row">
+                <label for="lambdaRange" data-i18n="split.lambdaLabel">λ 正则强度</label>
+                <input type="range" id="lambdaRange" min="0" max="2" step="0.1" value="1">
+                <b id="lambdaVal">1.0</b>
+              </div>
+            </div>
+            <div class="side-card formula-box" id="formulaBox"></div>
+          </div>
+        </div>
+        <div class="demo-controls" style="border-top:none;background:transparent;padding:14px 0 0">
+          <button type="button" class="btn small primary" id="scanSplit" data-i18n="split.scan">▶ 扫描候选分裂</button>
+          <div class="split-chips" id="candidateChips"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 04 缺失值 ================= -->
+  <section class="section reveal" id="missing">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="missing.eyebrow">04 · 缺失值路由</span>
+      <h2 data-i18n="missing.title">遇到空值不用填充，走训练时学到的默认方向</h2>
+      <p data-i18n="missing.p1">XGBoost 训练时会专门处理缺失值：对每个候选分裂，它分别假设“缺失样本全部走左”和“全部走右”，比较两种情况的增益，把更好的方向记录成这个节点的默认方向。</p>
+      <p data-i18n-html="missing.p2">预测时遇到 <code>NaN</code>，直接按默认方向走。拖动下面的滑块或者勾选“缺失”，看样本在树里怎样找到叶子。</p>
+    </div>
+
+    <div class="demo-card">
+      <div class="demo-head">
+        <h3 data-i18n="missing.demoTitle">一棵小树的缺失值分支</h3>
+        <div class="hint" data-i18n="missing.hint">这里训练时学到的默认方向是“走左”</div>
+      </div>
+      <div class="demo-body">
+        <div class="missing-layout">
+          <div class="missing-stage">
+            <svg id="missingSvg" viewBox="0 0 420 210" aria-label="缺失值默认方向演示" data-i18n-aria="missing.svgAria">
+              <line id="mEdgeL" class="edge" x1="210" y1="52" x2="100" y2="137"/>
+              <line id="mEdgeR" class="edge" x1="210" y1="52" x2="320" y2="137"/>
+              <text class="default-note" x="18" y="108" data-i18n="missing.defaultNote">← NaN 默认</text>
+              <g id="mRoot" class="node split">
+                <rect x="152" y="24" width="116" height="28" rx="9"/>
+                <text x="210" y="42">f₁ &lt; 0.5 ?</text>
+              </g>
+              <g id="mLeafL" class="node leaf">
+                <rect x="65" y="137" width="70" height="28" rx="9"/>
+                <text x="100" y="155">−0.20</text>
+              </g>
+              <g id="mLeafR" class="node leaf">
+                <rect x="285" y="137" width="70" height="28" rx="9"/>
+                <text x="320" y="155">+0.30</text>
+              </g>
+              <circle id="mToken" class="token" cx="210" cy="38" r="6"/>
+            </svg>
+          </div>
+          <div class="missing-controls">
+            <div class="m-ctl">
+              <div class="slider-row" style="margin-top:0">
+                <label for="mRange" data-i18n="missing.featureLabel">特征 f₁ 的值</label>
+                <input type="range" id="mRange" min="0" max="1" step="0.01" value="0.72">
+                <b id="mVal">0.72</b>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="mNaN">
+                <span data-i18n="missing.setNaN">设为缺失（NaN）</span>
+              </label>
+            </div>
+            <div class="missing-result" id="mResult"></div>
+            <div class="train-compare" aria-label="训练时缺失方向比较示意" data-i18n-aria="missing.compareAria">
+              <div class="compare-title" data-i18n="missing.compareTitle">训练时（示意）：缺失值走哪边？比较两种假设的 Gain</div>
+              <div class="compare-row">
+                <span data-i18n="missing.compareLeft">缺失走左</span>
+                <span class="cmp-bar"><i style="--w:78%"></i></span>
+                <b>0.42</b>
+              </div>
+              <div class="compare-row">
+                <span data-i18n="missing.compareRight">缺失走右</span>
+                <span class="cmp-bar"><i style="--w:34%"></i></span>
+                <b>0.18</b>
+              </div>
+              <div class="compare-note" data-i18n="missing.compareNote">选增益更大的方向 → 记为“默认走左”</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 05 分数拆解 ================= -->
+  <section class="section reveal" id="shap">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="shap.eyebrow">05 · 可加性与 SHAP</span>
+      <h2 data-i18n="shap.title">一次预测的 margin，可以拆回到每个特征头上</h2>
+      <p data-i18n-html="shap.p1">因为 XGBoost 本身就是加法模型，所以解释也天然可加：<code>margin = bias + Σ 特征贡献</code>。这正是 SHAP 值在树模型上的性质——每个特征贡献一个数，加起来正好等于原始 margin。</p>
+      <p data-i18n-html="shap.p2">下面还是前面那个样本（<code>x₁ = 0.72, x₂ = 0.35</code>），margin 同样是 0.50，经过 sigmoid 得到 0.62。看条形怎样从中心线向左右展开。</p>
+    </div>
+
+    <div class="demo-card">
+      <div class="demo-head">
+        <h3 data-i18n="shap.demoTitle">把 margin = 0.50 拆成特征贡献</h3>
+        <div class="hint" data-i18n="shap.hint">向右为正贡献，向左为负贡献</div>
+      </div>
+      <div class="demo-body">
+        <div class="shap-demo" id="shapDemo">
+          <div class="shap-rows">
+            <div class="shap-row">
+              <span class="shap-name">bias</span>
+              <div class="shap-track"><i class="neg bias" style="--w:5%;--i:0"></i></div>
+              <b class="shap-val neg">−0.05</b>
+            </div>
+            <div class="shap-row">
+              <span class="shap-name" data-i18n="shap.rowCtr">历史点击率</span>
+              <div class="shap-track"><i class="pos" style="--w:42%;--i:1"></i></div>
+              <b class="shap-val pos">+0.42</b>
+            </div>
+            <div class="shap-row">
+              <span class="shap-name" data-i18n="shap.rowHour">时段</span>
+              <div class="shap-track"><i class="pos" style="--w:16%;--i:2"></i></div>
+              <b class="shap-val pos">+0.16</b>
+            </div>
+            <div class="shap-row">
+              <span class="shap-name" data-i18n="shap.rowBid">出价</span>
+              <div class="shap-track"><i class="pos" style="--w:9%;--i:3"></i></div>
+              <b class="shap-val pos">+0.09</b>
+            </div>
+            <div class="shap-row">
+              <span class="shap-name" data-i18n="shap.rowAge">年龄</span>
+              <div class="shap-track"><i class="neg" style="--w:12%;--i:4"></i></div>
+              <b class="shap-val neg">−0.12</b>
+            </div>
+          </div>
+          <div class="shap-eq" data-i18n-html="shap.eq">
+            bias −0.05 + 0.42 + 0.16 + 0.09 − 0.12 = <b>margin 0.50</b><br>
+            sigmoid(0.50) = <b>0.622</b> ≈ 正类概率 62%
+          </div>
+          <div class="shap-note" data-i18n-html="shap.note">这就是 XGBoost 的 <code>PredictContribs</code>（精确 TreeSHAP）在做的事：把一棵树路径上的贡献按权重分摊到特征上。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 总结 ================= -->
+  <section class="section reveal" id="summary">
+    <div class="section-head">
+      <span class="eyebrow" data-i18n="summary.eyebrow">Takeaways</span>
+      <h2 data-i18n="summary.title">记住这 6 句话，就抓住了 XGBoost 的主干</h2>
+    </div>
+    <div class="summary-grid">
+      <div class="sum-card">
+        <div class="num">01</div>
+        <h3 data-i18n="summary.c1title">加法模型</h3>
+        <p data-i18n="summary.c1text">预测 = base margin + 所有小树的叶子分数之和。</p>
+      </div>
+      <div class="sum-card">
+        <div class="num">02</div>
+        <h3 data-i18n="summary.c2title">逐轮修正</h3>
+        <p data-i18n="summary.c2text">每轮新树拟合损失函数的一阶、二阶梯度，叶子分数为 −G/(H+λ)。</p>
+      </div>
+      <div class="sum-card">
+        <div class="num">03</div>
+        <h3 data-i18n="summary.c3title">分裂看增益</h3>
+        <p data-i18n="summary.c3text">比较分裂前后的 G²/(H+λ) 得分之差，再减去叶子门槛 γ。</p>
+      </div>
+      <div class="sum-card">
+        <div class="num">04</div>
+        <h3 data-i18n="summary.c4title">步长要小</h3>
+        <p data-i18n="summary.c4text">学习率 η、采样、正则项共同控制每一步的幅度，减少过拟合。</p>
+      </div>
+      <div class="sum-card">
+        <div class="num">05</div>
+        <h3 data-i18n="summary.c5title">缺失值有默认方向</h3>
+        <p data-i18n="summary.c5text">训练时比较左右增益，预测时 NaN 直接走记录下来的方向。</p>
+      </div>
+      <div class="sum-card">
+        <div class="num">06</div>
+        <h3 data-i18n="summary.c6title">预测就是查表</h3>
+        <p data-i18n="summary.c6text">推理不需要梯度：逐树走路径取叶子、相加，再做 sigmoid / softmax。</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer" data-i18n-html="footer.html">
+  <div style="opacity:.75">本页离线可用，所有动画均由原生 SVG / Canvas 实时计算绘制。</div>
+</footer>
+
+<script>
+(function(){
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const sleep = ms => new Promise(res => setTimeout(res, ms));
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+  const easeInOut = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  const prefersReduced = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const FONT = 'ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+
+  /* ---------- i18n (zh / en) ---------- */
+  const I18N = {
+    zh: {
+      'meta.title': 'XGBoost 原理动画 · 很多棵小树一起把误差改小',
+      'meta.desc': '用交互式动画理解 XGBoost：加法模型、逐树修正、多树相加、分裂增益、缺失值路由与可加性解释。',
+
+      'hero.eyebrow': 'XGBoost · 交互式原理演示',
+      'hero.title': '很多棵小树，<br>一起把误差改小。',
+      'hero.lead': '不用先啃论文。下面的动画会带你看见：加法模型怎样逐轮修正残差、一棵树怎样挑分裂、缺失值怎样走默认方向，以及一次预测的分数怎样拆成特征贡献。',
+      'hero.cta1': '开始看动画',
+      'hero.cta2': '阅读文字版',
+
+      'nav.aria': '章节导航',
+      'nav.brand': 'XGBoost <em>动画</em>',
+      'nav.boost': '01 逐树修正',
+      'nav.predict': '02 多树相加',
+      'nav.split': '03 分裂增益',
+      'nav.missing': '04 缺失值',
+      'nav.shap': '05 分数拆解',
+      'nav.langAria': '语言',
+
+      'boost.eyebrow': '01 · 加法模型与梯度提升',
+      'boost.title': '先画一条很糙的线，再一轮一轮补误差',
+      'boost.p1': 'XGBoost 的预测是一堆小树的输出相加。每一轮新树只做一件事：看当前预测还差多少（残差 / 梯度），然后朝减少误差的方向迈一小步。',
+      'boost.p2': '下面是一个真实计算出来的 1D 回归示例：橙色点是数据，绿色阶梯线是当前预测，红色虚线是还没被修正的残差。点“播放”，看新树怎样一轮轮把阶梯线推近数据。',
+      'boost.demoTitle': '逐轮提升：残差怎样被一棵棵小树吃掉',
+      'boost.hint': '每棵树的贡献都会乘以学习率 η',
+      'boost.legendReal': '真实值',
+      'boost.legendPred': '当前预测',
+      'boost.legendResidual': '残差',
+      'boost.canvasAria': '一维回归的梯度提升动画',
+      'boost.canvasX': '特征 x',
+      'boost.noteInitial': '初始预测：用所有样本的均值作为起点（对应 base_score）。',
+      'boost.noteRound': '第 {n} 轮：新树只朝残差方向迈一小步（乘以学习率 η），所以残差在一点点缩小。',
+      'boost.noteDone': '完成：残差已被大幅压缩。注意预测曲线始终是阶梯线的叠加——每棵树只贡献了自己那一小步。',
+      'boost.play': '▶ 播放',
+      'boost.pause': '⏸ 暂停',
+      'boost.replay': '↻ 重新播放',
+      'boost.step': '单步 +1 轮',
+      'boost.reset': '重置',
+      'boost.etaLabel': '学习率 η',
+      'boost.depthLabel': '树深度',
+      'boost.depth1': '1（2 片叶子）',
+      'boost.depth2': '2（4 片叶子）',
+      'boost.depth3': '3（8 片叶子）',
+      'boost.round': '轮次',
+      'boost.mse': '训练 MSE',
+
+      'predict.eyebrow': '02 · 预测过程',
+      'predict.title': '预测就是把样本送进每棵树，再把叶子分数加起来',
+      'predict.p1': '模型文件里保存的不是“类别”，而是一棵棵树的判断条件和叶子分数。给定样本 <code>x₁ = 0.72, x₂ = 0.35</code>，每棵树从根节点一路比较到一片叶子，所有叶子分数相加得到 margin，最后再过一次目标函数变换。',
+      'predict.p2': '这里以二分类 <code>binary:logistic</code> 为例：<code>base_score</code> 先转换到 margin 空间（0.5 → 0），三棵树相加得到 margin，再经过 sigmoid 变成概率。',
+      'predict.demoTitle': '三棵小树怎样合起来给出一个概率',
+      'predict.sampleHint': '样本：x₁ = 0.72，x₂ = 0.35',
+      'predict.tree': '树 {n}',
+      'predict.scoreAria': '分数累加面板',
+      'predict.base': 'base_score（转 margin）',
+      'predict.tree1Leaf': '树 1 的叶子',
+      'predict.tree2Leaf': '树 2 的叶子',
+      'predict.tree3Leaf': '树 3 的叶子',
+      'predict.marginTotal': 'margin = 全部相加',
+      'predict.replay': '▶ 播放预测过程',
+      'predict.hint': '先比较特征阈值，再取叶子分数；严格 <code>&lt;</code> 走左，否则走右。',
+
+      'split.eyebrow': '03 · 树怎样选分裂',
+      'split.title': '不是看熵或基尼，而是看“分裂后收益增加多少”',
+      'split.p1': '假设当前节点里有 4 个样本，它们的梯度 <code>g</code> 和二阶导 <code>h</code> 已经算好。把样本按某个特征排序后，一共有 3 个候选切分点。每切一次，都算一次增益：',
+      'split.p3': '点“扫描候选分裂”，看 3 个切分点被逐个比较；拖动 γ 和 λ，观察门槛费和正则化怎样改变分裂决策。',
+      'split.demoTitle': '4 个样本的候选分裂：谁带来的 Gain 最大？',
+      'split.hint': '蓝色柱 = 负梯度，红色柱 = 正梯度',
+      'split.svgAria': '候选分裂增益可视化',
+      'split.gainLabel': '当前候选的 Gain',
+      'split.gammaLabel': 'γ 叶子门槛',
+      'split.lambdaLabel': 'λ 正则强度',
+      'split.scan': '▶ 扫描候选分裂',
+      'split.left': '左子 L',
+      'split.right': '右子 R',
+      'split.sample': '样本 {n}',
+      'split.best': '✓ 最佳',
+      'split.listSep': '、',
+      'split.canSplit': '可以分裂（Gain > 0）',
+      'split.cannotSplit': '不分裂（Gain ≤ 0）',
+      'split.formulaTitle': '候选 {sub}：左 {left} ｜ 右 {right}',
+      'split.formulaLeft': '左：G_L = {gl}，H_L = {hl} → 得分 {sl}',
+      'split.formulaRight': '右：G_R = {gr}，H_R = {hr} → 得分 {sr}',
+      'split.formulaRoot': '不分裂：G = {g}，H = {h} → 得分 {s}',
+      'split.formulaGain': 'Gain = ½({sl} + {sr} − {sroot}) − γ = {gain}',
+
+      'missing.eyebrow': '04 · 缺失值路由',
+      'missing.title': '遇到空值不用填充，走训练时学到的默认方向',
+      'missing.p1': 'XGBoost 训练时会专门处理缺失值：对每个候选分裂，它分别假设“缺失样本全部走左”和“全部走右”，比较两种情况的增益，把更好的方向记录成这个节点的默认方向。',
+      'missing.p2': '预测时遇到 <code>NaN</code>，直接按默认方向走。拖动下面的滑块或者勾选“缺失”，看样本在树里怎样找到叶子。',
+      'missing.demoTitle': '一棵小树的缺失值分支',
+      'missing.hint': '这里训练时学到的默认方向是“走左”',
+      'missing.svgAria': '缺失值默认方向演示',
+      'missing.defaultNote': '← NaN 默认',
+      'missing.featureLabel': '特征 f₁ 的值',
+      'missing.setNaN': '设为缺失（NaN）',
+      'missing.compareAria': '训练时缺失方向比较示意',
+      'missing.compareTitle': '训练时（示意）：缺失值走哪边？比较两种假设的 Gain',
+      'missing.compareLeft': '缺失走左',
+      'missing.compareRight': '缺失走右',
+      'missing.compareNote': '选增益更大的方向 → 记为“默认走左”',
+      'missing.nanLeft': '<b>f₁ = NaN</b> → 按训练时记录的<b>默认方向</b>走左 → 叶子分数 <b>−0.20</b>',
+      'missing.nanRight': '<b>f₁ = NaN</b> → 按训练时记录的<b>默认方向</b>走右 → 叶子分数 <b>+0.30</b>',
+      'missing.valLeft': '<b>f₁ = {v}</b> &lt; 0.5 → 走左 → 叶子分数 <b>−0.20</b>',
+      'missing.valRight': '<b>f₁ = {v}</b> ≥ 0.5 → 走右 → 叶子分数 <b>+0.30</b>',
+
+      'shap.eyebrow': '05 · 可加性与 SHAP',
+      'shap.title': '一次预测的 margin，可以拆回到每个特征头上',
+      'shap.p1': '因为 XGBoost 本身就是加法模型，所以解释也天然可加：<code>margin = bias + Σ 特征贡献</code>。这正是 SHAP 值在树模型上的性质——每个特征贡献一个数，加起来正好等于原始 margin。',
+      'shap.p2': '下面还是前面那个样本（<code>x₁ = 0.72, x₂ = 0.35</code>），margin 同样是 0.50，经过 sigmoid 得到 0.62。看条形怎样从中心线向左右展开。',
+      'shap.demoTitle': '把 margin = 0.50 拆成特征贡献',
+      'shap.hint': '向右为正贡献，向左为负贡献',
+      'shap.rowCtr': '历史点击率',
+      'shap.rowHour': '时段',
+      'shap.rowBid': '出价',
+      'shap.rowAge': '年龄',
+      'shap.eq': 'bias −0.05 + 0.42 + 0.16 + 0.09 − 0.12 = <b>margin 0.50</b><br>sigmoid(0.50) = <b>0.622</b> ≈ 正类概率 62%',
+      'shap.note': '这就是 XGBoost 的 <code>PredictContribs</code>（精确 TreeSHAP）在做的事：把一棵树路径上的贡献按权重分摊到特征上。',
+
+      'summary.eyebrow': 'Takeaways',
+      'summary.title': '记住这 6 句话，就抓住了 XGBoost 的主干',
+      'summary.c1title': '加法模型',
+      'summary.c1text': '预测 = base margin + 所有小树的叶子分数之和。',
+      'summary.c2title': '逐轮修正',
+      'summary.c2text': '每轮新树拟合损失函数的一阶、二阶梯度，叶子分数为 −G/(H+λ)。',
+      'summary.c3title': '分裂看增益',
+      'summary.c3text': '比较分裂前后的 G²/(H+λ) 得分之差，再减去叶子门槛 γ。',
+      'summary.c4title': '步长要小',
+      'summary.c4text': '学习率 η、采样、正则项共同控制每一步的幅度，减少过拟合。',
+      'summary.c5title': '缺失值有默认方向',
+      'summary.c5text': '训练时比较左右增益，预测时 NaN 直接走记录下来的方向。',
+      'summary.c6title': '预测就是查表',
+      'summary.c6text': '推理不需要梯度：逐树走路径取叶子、相加，再做 sigmoid / softmax。',
+
+      'footer.html': '<div style="opacity:.75">本页离线可用，所有动画均由原生 SVG / Canvas 实时计算绘制。</div>'
+    },
+    en: {
+      'meta.title': 'XGBoost Algorithm Animation · Many Small Trees Reduce the Error Together',
+      'meta.desc': 'Understand XGBoost with interactive animations: additive model, stagewise residual fitting, tree summation, split gain, missing-value routing and additive explanations.',
+
+      'hero.eyebrow': 'XGBoost · Interactive Explainer',
+      'hero.title': 'Many small trees,<br>shrinking the error together.',
+      'hero.lead': 'No paper required. The animations below show how the additive model fixes residuals round by round, how a tree chooses a split, how missing values follow a default direction, and how a prediction is decomposed into feature contributions.',
+      'hero.cta1': 'Start the animations',
+      'hero.cta2': 'Read the text version',
+
+      'nav.aria': 'Section navigation',
+      'nav.brand': 'XGBoost <em>Explained</em>',
+      'nav.boost': '01 Residual Fitting',
+      'nav.predict': '02 Tree Sum',
+      'nav.split': '03 Split Gain',
+      'nav.missing': '04 Missing Values',
+      'nav.shap': '05 Score Breakdown',
+      'nav.langAria': 'Language',
+
+      'boost.eyebrow': '01 · Additive Model & Gradient Boosting',
+      'boost.title': 'Start with a rough line, then fill in the error round by round',
+      'boost.p1': 'XGBoost predictions are the sum of many small trees. Each new tree does one thing: it checks how far the current prediction is off (residual / gradient) and takes a small step to reduce the loss.',
+      'boost.p2': 'Below is a real 1D regression example: orange dots are data, the green step line is the current prediction, and red dashed lines are the remaining residuals. Press Play to watch new trees push the step line toward the data.',
+      'boost.demoTitle': 'Stagewise boosting: how small trees eat away the residuals',
+      'boost.hint': 'Each tree contribution is scaled by the learning rate η',
+      'boost.legendReal': 'Actual',
+      'boost.legendPred': 'Current prediction',
+      'boost.legendResidual': 'Residual',
+      'boost.canvasAria': 'Gradient boosting animation for 1D regression',
+      'boost.canvasX': 'Feature x',
+      'boost.noteInitial': 'Initial prediction: start from the mean of all samples (the base_score).',
+      'boost.noteRound': 'Round {n}: the new tree takes a small step along the residual direction (scaled by learning rate η), so the residuals shrink gradually.',
+      'boost.noteDone': 'Done: the residuals have been greatly reduced. Notice the prediction is still a sum of step functions — each tree contributes only its small step.',
+      'boost.play': '▶ Play',
+      'boost.pause': '⏸ Pause',
+      'boost.replay': '↻ Replay',
+      'boost.step': 'Step +1 round',
+      'boost.reset': 'Reset',
+      'boost.etaLabel': 'Learning rate η',
+      'boost.depthLabel': 'Tree depth',
+      'boost.depth1': '1 (2 leaves)',
+      'boost.depth2': '2 (4 leaves)',
+      'boost.depth3': '3 (8 leaves)',
+      'boost.round': 'Round',
+      'boost.mse': 'Training MSE',
+
+      'predict.eyebrow': '02 · Prediction',
+      'predict.title': 'Prediction means sending the sample through every tree and summing the leaf scores',
+      'predict.p1': 'A model file stores decision conditions and leaf scores for each tree, not a single category. Given <code>x₁ = 0.72, x₂ = 0.35</code>, each tree walks from the root to a leaf; all leaf scores are summed into a margin, which is then passed through the objective transform.',
+      'predict.p2': 'Here we use binary classification with <code>binary:logistic</code>: <code>base_score</code> is first converted to margin space (0.5 → 0), the three trees are added to get the margin, and sigmoid turns it into a probability.',
+      'predict.demoTitle': 'How three small trees combine into one probability',
+      'predict.sampleHint': 'Sample: x₁ = 0.72, x₂ = 0.35',
+      'predict.tree': 'Tree {n}',
+      'predict.scoreAria': 'Score accumulation panel',
+      'predict.base': 'base_score (to margin)',
+      'predict.tree1Leaf': 'Tree 1 leaf',
+      'predict.tree2Leaf': 'Tree 2 leaf',
+      'predict.tree3Leaf': 'Tree 3 leaf',
+      'predict.marginTotal': 'margin = sum of all',
+      'predict.replay': '▶ Play prediction',
+      'predict.hint': 'Compare feature thresholds first, then take the leaf score; strictly <code>&lt;</code> goes left, otherwise right.',
+
+      'split.eyebrow': '03 · How a Tree Chooses a Split',
+      'split.title': 'It is not entropy or Gini — it is how much the split increases the gain',
+      'split.p1': 'Suppose a node contains 4 samples whose gradients <code>g</code> and second derivatives <code>h</code> are already computed. After sorting samples by a feature there are 3 candidate cut points. Each cut yields a gain:',
+      'split.p3': 'Press “Scan candidate splits” to compare the 3 cut points one by one; drag γ and λ to see how the leaf threshold and regularization change the split decision.',
+      'split.demoTitle': 'Candidate splits for 4 samples: which gives the largest Gain?',
+      'split.hint': 'Blue bars = negative gradients, red bars = positive gradients',
+      'split.svgAria': 'Candidate split gain visualization',
+      'split.gainLabel': 'Gain of current candidate',
+      'split.gammaLabel': 'γ leaf threshold',
+      'split.lambdaLabel': 'λ regularization',
+      'split.scan': '▶ Scan candidate splits',
+      'split.left': 'Left child L',
+      'split.right': 'Right child R',
+      'split.sample': 'Sample {n}',
+      'split.best': '✓ Best',
+      'split.listSep': ', ',
+      'split.canSplit': 'Can split (Gain > 0)',
+      'split.cannotSplit': 'No split (Gain ≤ 0)',
+      'split.formulaTitle': 'Candidate {sub}: left {left} | right {right}',
+      'split.formulaLeft': 'Left: G_L = {gl}, H_L = {hl} → score {sl}',
+      'split.formulaRight': 'Right: G_R = {gr}, H_R = {hr} → score {sr}',
+      'split.formulaRoot': 'No split: G = {g}, H = {h} → score {s}',
+      'split.formulaGain': 'Gain = ½({sl} + {sr} − {sroot}) − γ = {gain}',
+
+      'missing.eyebrow': '04 · Missing-Value Routing',
+      'missing.title': 'No imputation needed — follow the default direction learned during training',
+      'missing.p1': 'XGBoost handles missing values explicitly during training: for each candidate split it assumes all missing samples go left and all go right, compares the gain, and records the better direction as this node default direction.',
+      'missing.p2': 'At prediction time, a <code>NaN</code> simply follows the default direction. Drag the slider below or check “Missing” to see how the sample finds its leaf.',
+      'missing.demoTitle': 'Missing-value branches in a small tree',
+      'missing.hint': 'The default direction learned here is “left”',
+      'missing.svgAria': 'Missing-value default direction demo',
+      'missing.defaultNote': '← NaN default',
+      'missing.featureLabel': 'Feature f₁ value',
+      'missing.setNaN': 'Set to missing (NaN)',
+      'missing.compareAria': 'Training-time missing-direction comparison',
+      'missing.compareTitle': 'During training (illustrative): which way should missing values go? Compare the Gain of both hypotheses',
+      'missing.compareLeft': 'Missing goes left',
+      'missing.compareRight': 'Missing goes right',
+      'missing.compareNote': 'Pick the direction with larger gain → recorded as “default left”',
+      'missing.nanLeft': '<b>f₁ = NaN</b> → follow the <b>default direction</b> learned in training to the left → leaf score <b>−0.20</b>',
+      'missing.nanRight': '<b>f₁ = NaN</b> → follow the <b>default direction</b> learned in training to the right → leaf score <b>+0.30</b>',
+      'missing.valLeft': '<b>f₁ = {v}</b> &lt; 0.5 → go left → leaf score <b>−0.20</b>',
+      'missing.valRight': '<b>f₁ = {v}</b> ≥ 0.5 → go right → leaf score <b>+0.30</b>',
+
+      'shap.eyebrow': '05 · Additivity & SHAP',
+      'shap.title': 'A prediction margin can be decomposed back onto each feature',
+      'shap.p1': 'Because XGBoost is itself an additive model, explanations are naturally additive: <code>margin = bias + Σ feature contributions</code>. This is exactly the property of SHAP values on tree models — each feature contributes one number, and they sum to the raw margin.',
+      'shap.p2': 'Using the same sample as before (<code>x₁ = 0.72, x₂ = 0.35</code>), the margin is again 0.50, and sigmoid gives 0.62. Watch the bars expand left and right from the center line.',
+      'shap.demoTitle': 'Decompose margin = 0.50 into feature contributions',
+      'shap.hint': 'Bars to the right are positive, to the left negative',
+      'shap.rowCtr': 'Historical CTR',
+      'shap.rowHour': 'Time of day',
+      'shap.rowBid': 'Bid',
+      'shap.rowAge': 'Age',
+      'shap.eq': 'bias −0.05 + 0.42 + 0.16 + 0.09 − 0.12 = <b>margin 0.50</b><br>sigmoid(0.50) = <b>0.622</b> ≈ positive-class probability 62%',
+      'shap.note': 'This is what XGBoost <code>PredictContribs</code> (exact TreeSHAP) does: it distributes the contributions along each tree path onto features according to their weights.',
+
+      'summary.eyebrow': 'Key Takeaways',
+      'summary.title': 'Remember these 6 points and you have the backbone of XGBoost',
+      'summary.c1title': 'Additive model',
+      'summary.c1text': 'prediction = base margin + sum of leaf scores from all small trees.',
+      'summary.c2title': 'Stagewise correction',
+      'summary.c2text': 'Each new tree fits first- and second-order gradients of the loss; the leaf score is −G/(H+λ).',
+      'summary.c3title': 'Splits use gain',
+      'summary.c3text': 'Compare the G²/(H+λ) score before and after splitting, then subtract the leaf threshold γ.',
+      'summary.c4title': 'Keep steps small',
+      'summary.c4text': 'Learning rate η, sampling and regularization together control step size and reduce overfitting.',
+      'summary.c5title': 'Missing values have a default direction',
+      'summary.c5text': 'Training compares left/right gains; at prediction time NaN follows the recorded direction.',
+      'summary.c6title': 'Prediction is table lookup',
+      'summary.c6text': 'Inference needs no gradients: walk each tree to a leaf, sum, then apply sigmoid / softmax.',
+
+      'footer.html': '<div style="opacity:.75">This page works offline; all animations are calculated and drawn live with native SVG / Canvas.</div>'
+    }
+  };
+
+  function detectInitialLang() {
+    try {
+      const saved = localStorage.getItem('xgboost_intro_lang');
+      if (saved === 'zh' || saved === 'en') return saved;
+    } catch (e) {}
+    try {
+      const q = new URLSearchParams(window.location.search).get('lang');
+      if (q === 'zh' || q === 'en') return q;
+    } catch (e) {}
+    return 'zh';
+  }
+
+  let currentLang = detectInitialLang();
+  const langHooks = [];
+
+  function tr(key, vars) {
+    const dict = I18N[currentLang] || I18N.zh;
+    let s = dict[key] != null ? dict[key] : (I18N.zh[key] != null ? I18N.zh[key] : key);
+    if (vars) {
+      s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? vars[k] : m));
+    }
+    return s;
+  }
+
+  function onLangChange(fn) {
+    langHooks.push(fn);
+  }
+
+  function applyI18nStatic() {
+    document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+    document.title = tr('meta.title');
+    const desc = $('meta[name="description"]');
+    if (desc) desc.setAttribute('content', tr('meta.desc'));
+    $$('[data-i18n]').forEach(el => {
+      el.textContent = tr(el.getAttribute('data-i18n'));
+    });
+    $$('[data-i18n-html]').forEach(el => {
+      el.innerHTML = tr(el.getAttribute('data-i18n-html'));
+    });
+    $$('[data-i18n-aria]').forEach(el => {
+      el.setAttribute('aria-label', tr(el.getAttribute('data-i18n-aria')));
+    });
+    $$('.lang-switch button').forEach(btn => {
+      btn.setAttribute('aria-pressed', btn.getAttribute('data-lang') === currentLang ? 'true' : 'false');
+    });
+  }
+
+  function setLanguage(lang, persist) {
+    const next = lang === 'en' ? 'en' : 'zh';
+    if (persist !== false) {
+      try { localStorage.setItem('xgboost_intro_lang', next); } catch (e) {}
+    }
+    const changed = next !== currentLang;
+    currentLang = next;
+    applyI18nStatic();
+    if (changed) {
+      langHooks.forEach(fn => {
+        try { fn(); } catch (e) {}
+      });
+    }
+  }
+
+  function bindLanguageSwitch() {
+    $$('.lang-switch button').forEach(btn => {
+      btn.addEventListener('click', () => setLanguage(btn.getAttribute('data-lang')));
+    });
+  }
+
+  function num(v, d) {
+    const digits = d == null ? 2 : d;
+    const rounded = Number(Number(v).toFixed(digits));
+    if (rounded === 0) return (0).toFixed(digits);
+    return (rounded < 0 ? '\u2212' : '') + Math.abs(rounded).toFixed(digits);
+  }
+
+  function svgEl(tag, attrs, parent) {
+    const el = document.createElementNS(svgNS, tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(k => el.setAttribute(k, attrs[k]));
+    }
+    if (parent) parent.appendChild(el);
+    return el;
+  }
+
+  function setupCanvas(canvas) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, rect.width);
+    const h = Math.max(200, rect.height);
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(h * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  /* ---------- reveal on scroll ---------- */
+  const revealEls = $$('.reveal');
+  if ('IntersectionObserver' in window) {
+    const revealIO = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in');
+          revealIO.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.10 });
+    revealEls.forEach(el => revealIO.observe(el));
+  } else {
+    revealEls.forEach(el => el.classList.add('in'));
+  }
+
+  /* ============================================================
+     01 · boosting demo
+     ============================================================ */
+  function initBoostDemo() {
+    const canvas = $('#boostCanvas');
+    if (!canvas) return;
+
+    const playBtn = $('#boostPlay');
+    const stepBtn = $('#boostStep');
+    const resetBtn = $('#boostReset');
+    const etaRange = $('#boostEta');
+    const etaLabel = $('#boostEtaVal');
+    const depthSel = $('#boostDepth');
+    const roundEl = $('#boostRound');
+    const mseEl = $('#boostMse');
+    const progressEl = $('#boostProgress');
+    const noteEl = $('#boostNote');
+
+    const N = 26;
+    const bx = [];
+    const by = [];
+    for (let i = 0; i < N; i++) {
+      const x = 0.04 + i * (0.92 / (N - 1));
+      const y = 0.16 + 0.64 * x + 0.15 * Math.sin(3 * Math.PI * x) + 0.025 * Math.sin(13 * x + 0.7);
+      bx.push(x);
+      by.push(y);
+    }
+
+    function fitTree(xs, rs, maxDepth) {
+      function meanOf(idxs) {
+        let s = 0;
+        for (let k = 0; k < idxs.length; k++) s += rs[idxs[k]];
+        return idxs.length ? s / idxs.length : 0;
+      }
+      function build(idxs, d) {
+        const value = meanOf(idxs);
+        if (d <= 0 || idxs.length < 4) return { leaf: true, value: value };
+        const sorted = idxs.slice().sort((a, b) => xs[a] - xs[b]);
+        let best = null;
+        for (let k = 0; k < sorted.length - 1; k++) {
+          const xa = xs[sorted[k]];
+          const xb = xs[sorted[k + 1]];
+          if (xb - xa < 1e-9) continue;
+          const left = sorted.slice(0, k + 1);
+          const right = sorted.slice(k + 1);
+          const ml = meanOf(left);
+          const mr = meanOf(right);
+          let sse = 0;
+          for (let a = 0; a < left.length; a++) {
+            const diff = rs[left[a]] - ml;
+            sse += diff * diff;
+          }
+          for (let b = 0; b < right.length; b++) {
+            const diff = rs[right[b]] - mr;
+            sse += diff * diff;
+          }
+          if (!best || sse < best.sse) best = { sse: sse, th: (xa + xb) / 2 };
+        }
+        if (!best) return { leaf: true, value: value };
+        const lIdx = idxs.filter(i => xs[i] <= best.th);
+        const rIdx = idxs.filter(i => xs[i] > best.th);
+        if (!lIdx.length || !rIdx.length) return { leaf: true, value: value };
+        return { leaf: false, th: best.th, left: build(lIdx, d - 1), right: build(rIdx, d - 1) };
+      }
+      const root = build(xs.map((_, i) => i), maxDepth);
+      return function predict(x) {
+        let node = root;
+        while (!node.leaf) node = x <= node.th ? node.left : node.right;
+        return node.value;
+      };
+    }
+
+    const GRID = 180;
+    const state = {
+      eta: parseFloat(etaRange.value),
+      depth: parseInt(depthSel.value, 10),
+      maxRounds: 16,
+      round: 0,
+      predPts: [],
+      predGrid: [],
+      oldPts: null,
+      newPts: null,
+      oldGrid: null,
+      newGrid: null,
+      tweenT: 1,
+      tweening: false,
+      tweenStart: 0,
+      rafId: 0,
+      tweenResolve: null,
+      playing: false,
+      runToken: 0
+    };
+
+    function resolveTween() {
+      if (state.tweenResolve) {
+        const r = state.tweenResolve;
+        state.tweenResolve = null;
+        r();
+      }
+    }
+
+    function stopAnim() {
+      state.runToken++;
+      state.playing = false;
+      cancelAnimationFrame(state.rafId);
+      state.tweening = false;
+      state.tweenT = 1;
+      resolveTween();
+    }
+
+    function updateUI() {
+      etaLabel.textContent = state.eta.toFixed(2);
+      etaLabel.style.fontFamily = 'var(--mono)';
+      playBtn.textContent = state.playing ? tr('boost.pause') : (state.round >= state.maxRounds ? tr('boost.replay') : tr('boost.play'));
+      stepBtn.disabled = state.playing || state.tweening || state.round >= state.maxRounds;
+      roundEl.textContent = state.round + ' / ' + state.maxRounds;
+      progressEl.style.width = (state.round / state.maxRounds * 100) + '%';
+      if (state.round === 0) {
+        noteEl.textContent = tr('boost.noteInitial');
+      } else if (state.round < state.maxRounds) {
+        noteEl.textContent = tr('boost.noteRound', { n: state.round });
+      } else {
+        noteEl.textContent = tr('boost.noteDone');
+      }
+    }
+
+    function reset() {
+      stopAnim();
+      state.round = 0;
+      const base = by.reduce((a, b) => a + b, 0) / N;
+      state.predPts = by.map(() => base);
+      state.predGrid = new Array(GRID).fill(base);
+      state.oldPts = state.predPts.slice();
+      state.newPts = state.predPts.slice();
+      state.oldGrid = state.predGrid.slice();
+      state.newGrid = state.predGrid.slice();
+      state.tweenT = 1;
+      updateUI();
+      draw();
+    }
+
+    function stepOnce() {
+      if (state.round >= state.maxRounds || state.tweening) return;
+      const residuals = by.map((y, i) => y - state.predPts[i]);
+      const predict = fitTree(bx, residuals, state.depth);
+      const newPts = state.predPts.map((p, i) => p + state.eta * predict(bx[i]));
+      const newGrid = state.predGrid.map((p, j) => p + state.eta * predict(j / (GRID - 1)));
+
+      state.oldPts = state.predPts.slice();
+      state.newPts = newPts;
+      state.oldGrid = state.predGrid.slice();
+      state.newGrid = newGrid;
+      state.predPts = newPts;
+      state.predGrid = newGrid;
+      state.round++;
+      state.tweenT = 0;
+      state.tweening = true;
+      state.tweenStart = performance.now();
+      updateUI();
+
+      cancelAnimationFrame(state.rafId);
+      const token = state.runToken;
+      const tick = now => {
+        if (!state.tweening || token !== state.runToken) return;
+        const t = clamp((now - state.tweenStart) / 560, 0, 1);
+        state.tweenT = easeOutCubic(t);
+        draw();
+        if (t < 1) {
+          state.rafId = requestAnimationFrame(tick);
+        } else {
+          state.tweening = false;
+          state.tweenT = 1;
+          draw();
+          updateUI();
+          resolveTween();
+        }
+      };
+      state.rafId = requestAnimationFrame(tick);
+    }
+
+    function waitTween() {
+      return new Promise(res => {
+        if (!state.tweening) { res(); return; }
+        state.tweenResolve = res;
+      });
+    }
+
+    async function togglePlay() {
+      if (state.playing) {
+        state.playing = false;
+        updateUI();
+        return;
+      }
+      if (state.round >= state.maxRounds) reset();
+      state.playing = true;
+      const token = ++state.runToken;
+      updateUI();
+      while (state.playing && state.round < state.maxRounds && token === state.runToken) {
+        stepOnce();
+        await waitTween();
+        if (!state.playing || token !== state.runToken) break;
+        await sleep(230);
+      }
+      if (token === state.runToken) {
+        state.playing = false;
+        updateUI();
+      }
+    }
+
+    function draw() {
+      const sized = setupCanvas(canvas);
+      const ctx = sized.ctx;
+      const w = sized.w;
+      const h = sized.h;
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 46, padR = 16, padT = 18, padB = 34;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+      const X = x => padL + x * plotW;
+      const Y = y => h - padB - y * plotH;
+
+      ctx.font = '11px ' + FONT;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'right';
+      [0, 0.25, 0.5, 0.75, 1].forEach(v => {
+        const py = Y(v);
+        ctx.strokeStyle = 'rgba(148,163,184,.18)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, py);
+        ctx.lineTo(w - padR, py);
+        ctx.stroke();
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(v === 0 || v === 1 ? String(v) : v.toFixed(2), padL - 8, py);
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(tr('boost.canvasX'), padL + plotW / 2, h - 9);
+
+      const t = state.tweenT;
+      const pts = by.map((_, i) => {
+        const a = state.oldPts ? state.oldPts[i] : state.predPts[i];
+        const b = state.newPts ? state.newPts[i] : state.predPts[i];
+        return a + (b - a) * t;
+      });
+
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(225,29,72,.45)';
+      ctx.lineWidth = 1.2;
+      for (let i = 0; i < N; i++) {
+        const px = X(bx[i]);
+        ctx.beginPath();
+        ctx.moveTo(px, Y(by[i]));
+        ctx.lineTo(px, Y(pts[i]));
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      const grid = new Array(GRID);
+      for (let j = 0; j < GRID; j++) {
+        const a = state.oldGrid ? state.oldGrid[j] : state.predGrid[j];
+        const b = state.newGrid ? state.newGrid[j] : state.predGrid[j];
+        grid[j] = a + (b - a) * t;
+      }
+      ctx.beginPath();
+      let prevY = null;
+      for (let j = 0; j < GRID; j++) {
+        const px = X(j / (GRID - 1));
+        const py = Y(grid[j]);
+        if (j === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, prevY);
+          ctx.lineTo(px, py);
+        }
+        prevY = py;
+      }
+      ctx.strokeStyle = '#0f766e';
+      ctx.lineWidth = 2.6;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      for (let i = 0; i < N; i++) {
+        const px = X(bx[i]);
+        const py = Y(by[i]);
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fillStyle = '#d97706';
+        ctx.fill();
+        ctx.strokeStyle = '#fffdf8';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      let mse = 0;
+      for (let i = 0; i < N; i++) {
+        const d = by[i] - pts[i];
+        mse += d * d;
+      }
+      mse /= N;
+      if (mseEl) mseEl.textContent = mse.toFixed(4);
+    }
+
+    playBtn.addEventListener('click', togglePlay);
+    stepBtn.addEventListener('click', () => {
+      if (!state.playing && !state.tweening) stepOnce();
+    });
+    resetBtn.addEventListener('click', reset);
+    etaRange.addEventListener('input', () => {
+      state.eta = parseFloat(etaRange.value);
+      reset();
+    });
+    depthSel.addEventListener('change', () => {
+      state.depth = parseInt(depthSel.value, 10);
+      reset();
+    });
+
+    window.addEventListener('resize', () => { draw(); });
+    if ('ResizeObserver' in window) {
+      const ro = new ResizeObserver(() => { draw(); });
+      ro.observe(canvas);
+    }
+
+    reset();
+    onLangChange(() => { updateUI(); draw(); });
+
+    if ('IntersectionObserver' in window && !prefersReduced()) {
+      let auto = false;
+      const io = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting && !auto) {
+            auto = true;
+            io.disconnect();
+            togglePlay();
+          }
+        });
+      }, { threshold: 0.35 });
+      io.observe(canvas);
+    }
+  }
+
+  /* ============================================================
+     02 · prediction demo (three trees + scoreboard)
+     ============================================================ */
+  function initPredictDemo() {
+    const row = $('#treeRow');
+    if (!row) return;
+
+    const trees = [
+      {
+        nodes: [
+          { id: 0, x: 118, y: 28, type: 'split', text: 'x\u2081 < 0.5' },
+          { id: 1, x: 58, y: 98, type: 'split', text: 'x\u2082 < 0.4' },
+          { id: 2, x: 180, y: 98, type: 'split', text: 'x\u2081 < 0.8' },
+          { id: 3, x: 28, y: 170, type: 'leaf', text: '0.10' },
+          { id: 4, x: 88, y: 170, type: 'leaf', text: '0.28' },
+          { id: 5, x: 148, y: 170, type: 'leaf', text: '0.42' },
+          { id: 6, x: 208, y: 170, type: 'leaf', text: '0.65' }
+        ],
+        edges: [[0, 1], [0, 2], [1, 3], [1, 4], [2, 5], [2, 6]],
+        path: [0, 2, 5],
+        value: 0.42
+      },
+      {
+        nodes: [
+          { id: 0, x: 118, y: 28, type: 'split', text: 'x\u2082 < 0.5' },
+          { id: 1, x: 58, y: 98, type: 'split', text: 'x\u2081 < 0.6' },
+          { id: 2, x: 180, y: 98, type: 'split', text: 'x\u2082 < 0.9' },
+          { id: 3, x: 28, y: 170, type: 'leaf', text: '\u22120.22' },
+          { id: 4, x: 88, y: 170, type: 'leaf', text: '\u22120.10' },
+          { id: 5, x: 148, y: 170, type: 'leaf', text: '0.18' },
+          { id: 6, x: 208, y: 170, type: 'leaf', text: '0.30' }
+        ],
+        edges: [[0, 1], [0, 2], [1, 3], [1, 4], [2, 5], [2, 6]],
+        path: [0, 1, 4],
+        value: -0.10
+      },
+      {
+        nodes: [
+          { id: 0, x: 118, y: 28, type: 'split', text: 'x\u2081 < 0.6' },
+          { id: 1, x: 58, y: 98, type: 'split', text: 'x\u2082 < 0.3' },
+          { id: 2, x: 180, y: 98, type: 'split', text: 'x\u2082 < 0.6' },
+          { id: 3, x: 28, y: 170, type: 'leaf', text: '0.05' },
+          { id: 4, x: 88, y: 170, type: 'leaf', text: '\u22120.25' },
+          { id: 5, x: 148, y: 170, type: 'leaf', text: '0.18' },
+          { id: 6, x: 208, y: 170, type: 'leaf', text: '0.36' }
+        ],
+        edges: [[0, 1], [0, 2], [1, 3], [1, 4], [2, 5], [2, 6]],
+        path: [0, 2, 5],
+        value: 0.18
+      }
+    ];
+
+    const els = trees.map((tree, treeIndex) => {
+      const card = document.createElement('div');
+      card.className = 'tree-card';
+      const head = document.createElement('div');
+      head.className = 'tree-head';
+      const title = document.createElement('span');
+      title.textContent = tr('predict.tree', { n: treeIndex + 1 });
+      const value = document.createElement('span');
+      value.className = 'tree-value';
+      value.textContent = '—';
+      head.appendChild(title);
+      head.appendChild(value);
+      card.appendChild(head);
+
+      const svg = svgEl('svg', { viewBox: '0 0 236 200', class: 'tree-svg' });
+      const edgeEls = new Map();
+      tree.edges.forEach(pair => {
+        const a = tree.nodes.find(n => n.id === pair[0]);
+        const b = tree.nodes.find(n => n.id === pair[1]);
+        const line = svgEl('line', {
+          x1: a.x, y1: a.y + 13, x2: b.x, y2: b.y - 13, class: 'edge'
+        }, svg);
+        edgeEls.set(pair[0] + '-' + pair[1], line);
+      });
+      const nodeEls = new Map();
+      tree.nodes.forEach(n => {
+        const g = svgEl('g', { class: 'node ' + (n.type === 'leaf' ? 'leaf' : 'split') }, svg);
+        svgEl('rect', {
+          x: n.x - 27, y: n.y - 12, width: 54, height: 24, rx: 8
+        }, g);
+        const text = svgEl('text', { x: n.x, y: n.y + 4 }, g);
+        text.textContent = n.text;
+        nodeEls.set(n.id, g);
+      });
+      const token = svgEl('circle', {
+        r: 5.5, cx: tree.nodes[0].x, cy: tree.nodes[0].y, class: 'token'
+      }, svg);
+
+      card.appendChild(svg);
+      row.appendChild(card);
+      return { card: card, svg: svg, edgeEls: edgeEls, nodeEls: nodeEls, token: token, valueEl: value, titleEl: title };
+    });
+
+    /* sigmoid mini-chart */
+    const sigSvg = $('#sigmoidChart');
+    let sigMarker = null;
+    function marginToX(m) { return 14 + clamp((m + 3) / 6, 0, 1) * 212; }
+    function probToY(p) { return 94 - clamp(p, 0, 1) * 78; }
+
+    if (sigSvg) {
+      let d = '';
+      for (let i = 0; i <= 100; i++) {
+        const m = -3 + 6 * i / 100;
+        const p = 1 / (1 + Math.exp(-m));
+        const x = marginToX(m);
+        const y = probToY(p);
+        d += (i === 0 ? 'M' : 'L') + x.toFixed(1) + ' ' + y.toFixed(1) + ' ';
+      }
+      sigSvg.innerHTML =
+        '<line class="sig-axis" x1="14" y1="94" x2="226" y2="94"/>' +
+        '<line class="sig-grid" x1="120" y1="16" x2="120" y2="94"/>' +
+        '<line class="sig-grid" x1="14" y1="55" x2="226" y2="55"/>' +
+        '<path class="sig-path" d="' + d + '"/>';
+      sigMarker = svgEl('circle', { id: 'sigMarker', cx: 120, cy: 55, r: 4.5, class: 'sig-marker' }, sigSvg);
+    }
+
+    const scoreMargin = $('#scoreMargin');
+    const scoreProb = $('#scoreProb');
+    const scoreRows = $$('[data-tree-score]');
+
+    let predRunId = 0;
+    let marginRaf = 0;
+
+    function updateMarginUI(m) {
+      const p = 1 / (1 + Math.exp(-m));
+      if (scoreMargin) scoreMargin.textContent = num(m, 2);
+      if (scoreProb) scoreProb.textContent = p.toFixed(3);
+      if (sigMarker) {
+        sigMarker.setAttribute('cx', marginToX(m));
+        sigMarker.setAttribute('cy', probToY(p));
+      }
+    }
+
+    function animateNumber(from, to, dur, runId, cb) {
+      cancelAnimationFrame(marginRaf);
+      return new Promise(res => {
+        const t0 = performance.now();
+        const frame = now => {
+          if (runId !== predRunId) { res(false); return; }
+          const t = Math.min(1, (now - t0) / dur);
+          cb(from + (to - from) * easeOutCubic(t));
+          if (t < 1) {
+            marginRaf = requestAnimationFrame(frame);
+          } else {
+            res(true);
+          }
+        };
+        marginRaf = requestAnimationFrame(frame);
+      });
+    }
+
+    function animateSegment(el, from, to, dur, runId) {
+      return new Promise(res => {
+        const t0 = performance.now();
+        const frame = now => {
+          if (runId !== predRunId) { res(false); return; }
+          const t = Math.min(1, (now - t0) / dur);
+          const e = easeInOut(t);
+          el.token.setAttribute('cx', from.x + (to.x - from.x) * e);
+          el.token.setAttribute('cy', from.y + (to.y - from.y) * e);
+          if (t < 1) {
+            requestAnimationFrame(frame);
+          } else {
+            res(true);
+          }
+        };
+        requestAnimationFrame(frame);
+      });
+    }
+
+    function resetPredictionUI() {
+      els.forEach(el => {
+        el.card.classList.remove('active', 'done');
+        el.edgeEls.forEach(line => line.classList.remove('path-on'));
+        el.nodeEls.forEach(node => node.classList.remove('path-on', 'hit'));
+        el.token.style.opacity = '0';
+        const rootNode = trees[els.indexOf(el)].nodes[0];
+        el.token.setAttribute('cx', rootNode.x);
+        el.token.setAttribute('cy', rootNode.y);
+        el.valueEl.textContent = '—';
+        el.valueEl.classList.remove('show');
+      });
+      scoreRows.forEach(r => {
+        r.classList.remove('revealed');
+        r.querySelector('b').textContent = '—';
+      });
+      if (scoreProb) scoreProb.classList.remove('pulse');
+      updateMarginUI(0);
+    }
+
+    async function runPrediction() {
+      const runId = ++predRunId;
+      cancelAnimationFrame(marginRaf);
+      resetPredictionUI();
+      await sleep(220);
+      if (runId !== predRunId) return;
+
+      let margin = 0;
+      for (let i = 0; i < trees.length; i++) {
+        if (runId !== predRunId) return;
+        const tree = trees[i];
+        const el = els[i];
+        el.card.classList.add('active');
+        el.token.style.opacity = '1';
+
+        const path = tree.path;
+        const rootNode = tree.nodes.find(n => n.id === path[0]);
+        el.token.setAttribute('cx', rootNode.x);
+        el.token.setAttribute('cy', rootNode.y);
+        el.nodeEls.get(path[0]).classList.add('path-on');
+
+        for (let k = 0; k < path.length - 1; k++) {
+          const a = tree.nodes.find(n => n.id === path[k]);
+          const b = tree.nodes.find(n => n.id === path[k + 1]);
+          const edge = el.edgeEls.get(path[k] + '-' + path[k + 1]);
+          if (edge) edge.classList.add('path-on');
+          const ok = await animateSegment(el, a, b, 320, runId);
+          if (!ok || runId !== predRunId) return;
+          el.nodeEls.get(path[k + 1]).classList.add('path-on');
+        }
+
+        const leafNode = tree.nodes.find(n => n.id === path[path.length - 1]);
+        const leafEl = el.nodeEls.get(leafNode.id);
+        leafEl.classList.remove('hit');
+        void leafEl.getBoundingClientRect();
+        leafEl.classList.add('hit');
+
+        el.valueEl.textContent = num(tree.value, 2);
+        el.valueEl.classList.add('show');
+
+        const scoreRow = scoreRows[i];
+        if (scoreRow) {
+          scoreRow.querySelector('b').textContent = num(tree.value, 2);
+          scoreRow.classList.add('revealed');
+        }
+
+        const prev = margin;
+        margin += tree.value;
+        const animated = await animateNumber(prev, margin, 420, runId, updateMarginUI);
+        if (!animated || runId !== predRunId) return;
+
+        el.card.classList.remove('active');
+        el.card.classList.add('done');
+        await sleep(200);
+      }
+
+      if (runId !== predRunId) return;
+      if (scoreProb) {
+        scoreProb.classList.add('pulse');
+        setTimeout(() => scoreProb.classList.remove('pulse'), 760);
+      }
+    }
+
+    const replayBtn = $('#predReplay');
+    if (replayBtn) replayBtn.addEventListener('click', runPrediction);
+
+    resetPredictionUI();
+    onLangChange(() => {
+      els.forEach((el, i) => { el.titleEl.textContent = tr('predict.tree', { n: i + 1 }); });
+    });
+
+    if ('IntersectionObserver' in window && !prefersReduced()) {
+      let auto = false;
+      const io = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting && !auto) {
+            auto = true;
+            io.disconnect();
+            runPrediction();
+          }
+        });
+      }, { threshold: 0.30 });
+      io.observe($('#predictDemo'));
+    }
+  }
+
+  /* ============================================================
+     03 · split gain demo
+     ============================================================ */
+  function initSplitDemo() {
+    const svg = $('#splitSvg');
+    if (!svg) return;
+
+    const samples = [
+      { g: -0.9, h: 1.0 },
+      { g: -0.4, h: 1.0 },
+      { g: 0.3, h: 1.0 },
+      { g: 1.0, h: 1.0 }
+    ];
+    const centers = [88, 226, 364, 502];
+    const sub = ['', 't\u2081', 't\u2082', 't\u2083'];
+
+    const gammaRange = $('#gammaRange');
+    const lambdaRange = $('#lambdaRange');
+    const gammaVal = $('#gammaVal');
+    const lambdaVal = $('#lambdaVal');
+    const formulaBox = $('#formulaBox');
+    const gainFill = $('#gainFill');
+    const gainBig = $('#gainBig');
+    const gainStatus = $('#gainStatus');
+    const chipsEl = $('#candidateChips');
+    const scanBtn = $('#scanSplit');
+
+    let gamma = parseFloat(gammaRange.value);
+    let lambda = parseFloat(lambdaRange.value);
+    let activeSplit = 2;
+    let scanToken = 0;
+
+    const leftRect = svgEl('rect', {
+      y: 34, height: 174, rx: 14, class: 'group-left'
+    }, svg);
+    const rightRect = svgEl('rect', {
+      y: 34, height: 174, rx: 14, class: 'group-right'
+    }, svg);
+    const leftLabel = svgEl('text', { y: 226, class: 'group-label' }, svg);
+    leftLabel.textContent = tr('split.left');
+    const rightLabel = svgEl('text', { y: 226, class: 'group-label right' }, svg);
+    rightLabel.textContent = tr('split.right');
+
+    svgEl('line', { x1: 40, y1: 150, x2: 560, y2: 150, class: 'baseline' }, svg);
+
+    const sampleNameEls = [];
+    samples.forEach((s, i) => {
+      const cx = centers[i];
+      const barH = Math.abs(s.g) * 82;
+      const top = 150 - barH;
+      svgEl('rect', {
+        x: cx - 26, y: top, width: 52, height: barH, rx: 7,
+        fill: s.g >= 0 ? '#e11d48' : '#2563eb', opacity: '0.88'
+      }, svg);
+      const val = svgEl('text', {
+        x: cx, y: top - 9, 'text-anchor': 'middle',
+        class: 'bar-val ' + (s.g >= 0 ? 'pos' : 'neg')
+      }, svg);
+      val.textContent = num(s.g, 2);
+      const name = svgEl('text', {
+        x: cx, y: 171, 'text-anchor': 'middle', class: 'sample-name'
+      }, svg);
+      name.textContent = tr('split.sample', { n: i + 1 });
+      sampleNameEls.push(name);
+      const hv = svgEl('text', {
+        x: cx, y: 189, 'text-anchor': 'middle', class: 'sample-h'
+      }, svg);
+      hv.textContent = 'h = ' + num(s.h, 2);
+    });
+
+    const thresholdGroup = svgEl('g', { class: 'threshold-group' }, svg);
+    svgEl('line', { x1: 0, y1: 26, x2: 0, y2: 204, class: 'threshold-line' }, thresholdGroup);
+    const thresholdLabel = svgEl('text', {
+      x: 0, y: 16, 'text-anchor': 'middle', class: 'threshold-label'
+    }, thresholdGroup);
+
+    function calcSplit(split, g, lam) {
+      const left = samples.slice(0, split);
+      const right = samples.slice(split);
+      const GL = left.reduce((a, b) => a + b.g, 0);
+      const HL = left.reduce((a, b) => a + b.h, 0);
+      const GR = right.reduce((a, b) => a + b.g, 0);
+      const HR = right.reduce((a, b) => a + b.h, 0);
+      const G = GL + GR;
+      const H = HL + HR;
+      const scoreL = GL * GL / (HL + lam);
+      const scoreR = GR * GR / (HR + lam);
+      const scoreRoot = G * G / (H + lam);
+      const gainBase = 0.5 * (scoreL + scoreR - scoreRoot);
+      return {
+        split: split, GL: GL, HL: HL, GR: GR, HR: HR, G: G, H: H,
+        scoreL: scoreL, scoreR: scoreR, scoreRoot: scoreRoot,
+        gainBase: gainBase, gain: gainBase - g
+      };
+    }
+
+    function updateVisual() {
+      const res = [1, 2, 3].map(s => calcSplit(s, gamma, lambda));
+      const active = res[activeSplit - 1];
+      let best = null;
+      res.forEach(r => {
+        if (r.gain > 0 && (!best || r.gain > best.gain)) best = r;
+      });
+
+      const leftEnd = activeSplit - 1;
+      const leftX = centers[0] - 40;
+      const leftW = centers[leftEnd] - centers[0] + 80;
+      leftRect.setAttribute('x', leftX);
+      leftRect.setAttribute('width', leftW);
+      leftLabel.setAttribute('x', leftX + leftW / 2);
+
+      const rightStart = activeSplit;
+      const rightX = centers[rightStart] - 40;
+      const rightW = centers[3] - centers[rightStart] + 80;
+      rightRect.setAttribute('x', rightX);
+      rightRect.setAttribute('width', rightW);
+      rightLabel.setAttribute('x', rightX + rightW / 2);
+
+      const tx = (centers[activeSplit - 1] + centers[activeSplit]) / 2;
+      thresholdGroup.style.transform = 'translateX(' + tx + 'px)';
+      const isBestActive = !!best && best.split === activeSplit;
+      thresholdGroup.classList.toggle('best', isBestActive);
+      thresholdLabel.textContent = sub[activeSplit] + (isBestActive ? ' \u2605' : '');
+
+      gainFill.style.width = (clamp(active.gain / 0.8, 0, 1) * 100) + '%';
+      gainFill.classList.toggle('negative', active.gain <= 0);
+      gainBig.textContent = num(active.gain, 3);
+      gainStatus.textContent = active.gain > 0 ? tr('split.canSplit') : tr('split.cannotSplit');
+      gainStatus.classList.toggle('bad', active.gain <= 0);
+
+      const sep = tr('split.listSep');
+      const leftNames = [];
+      for (let i = 0; i < activeSplit; i++) leftNames.push(tr('split.sample', { n: i + 1 }));
+      const rightNames = [];
+      for (let i = activeSplit; i < 4; i++) rightNames.push(tr('split.sample', { n: i + 1 }));
+
+      formulaBox.innerHTML =
+        '<div class="formula-title">' + tr('split.formulaTitle', {
+          sub: sub[activeSplit], left: leftNames.join(sep), right: rightNames.join(sep)
+        }) + '</div>' +
+        '<div class="fline">' + tr('split.formulaLeft', {
+          gl: num(active.GL, 2), hl: num(active.HL, 2), sl: num(active.scoreL, 3)
+        }) + '</div>' +
+        '<div class="fline">' + tr('split.formulaRight', {
+          gr: num(active.GR, 2), hr: num(active.HR, 2), sr: num(active.scoreR, 3)
+        }) + '</div>' +
+        '<div class="fline">' + tr('split.formulaRoot', {
+          g: num(active.G, 2), h: num(active.H, 2), s: num(active.scoreRoot, 3)
+        }) + '</div>' +
+        '<div class="fline hl">' + tr('split.formulaGain', {
+          sl: num(active.scoreL, 3), sr: num(active.scoreR, 3),
+          sroot: num(active.scoreRoot, 3), gain: num(active.gain, 3)
+        }) + '</div>';
+
+      chipsEl.innerHTML = res.map(r => {
+        const isActive = r.split === activeSplit;
+        const isBest = !!best && best.split === r.split;
+        return '<button type="button" class="split-chip' + (isActive ? ' active' : '') + (isBest ? ' best' : '') + '" data-s="' + r.split + '">' +
+          sub[r.split] + ' <b>' + num(r.gain, 3) + '</b>' + (isBest ? '<span>' + tr('split.best') + '</span>' : '') +
+          '</button>';
+      }).join('');
+    }
+
+    async function scanSplits() {
+      const token = ++scanToken;
+      for (let s = 1; s <= 3; s++) {
+        activeSplit = s;
+        updateVisual();
+        await sleep(880);
+        if (token !== scanToken) return;
+      }
+      const res = [1, 2, 3].map(s => calcSplit(s, gamma, lambda));
+      let best = res[0];
+      res.forEach(r => { if (r.gain > best.gain) best = r; });
+      if (best.gain <= 0) best = res[1];
+      activeSplit = best.split;
+      updateVisual();
+    }
+
+    gammaRange.addEventListener('input', () => {
+      gamma = parseFloat(gammaRange.value);
+      gammaVal.textContent = num(gamma, 2);
+      scanToken++;
+      updateVisual();
+    });
+    lambdaRange.addEventListener('input', () => {
+      lambda = parseFloat(lambdaRange.value);
+      lambdaVal.textContent = lambda.toFixed(1);
+      scanToken++;
+      updateVisual();
+    });
+    chipsEl.addEventListener('click', e => {
+      const btn = e.target.closest('[data-s]');
+      if (!btn) return;
+      scanToken++;
+      activeSplit = parseInt(btn.getAttribute('data-s'), 10);
+      updateVisual();
+    });
+    if (scanBtn) scanBtn.addEventListener('click', scanSplits);
+
+    gammaVal.textContent = num(gamma, 2);
+    lambdaVal.textContent = lambda.toFixed(1);
+    updateVisual();
+    onLangChange(() => {
+      leftLabel.textContent = tr('split.left');
+      rightLabel.textContent = tr('split.right');
+      sampleNameEls.forEach((el, i) => { el.textContent = tr('split.sample', { n: i + 1 }); });
+      updateVisual();
+    });
+
+    if ('IntersectionObserver' in window && !prefersReduced()) {
+      let auto = false;
+      const io = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting && !auto) {
+            auto = true;
+            io.disconnect();
+            scanSplits();
+          }
+        });
+      }, { threshold: 0.35 });
+      io.observe(svg);
+    }
+  }
+
+  /* ============================================================
+     04 · missing value demo
+     ============================================================ */
+  function initMissingDemo() {
+    const range = $('#mRange');
+    if (!range) return;
+
+    const nanBox = $('#mNaN');
+    const valEl = $('#mVal');
+    const result = $('#mResult');
+    const edgeL = $('#mEdgeL');
+    const edgeR = $('#mEdgeR');
+    const leafL = $('#mLeafL');
+    const leafR = $('#mLeafR');
+    const token = $('#mToken');
+
+    function update() {
+      const missing = nanBox.checked;
+      const v = parseFloat(range.value);
+      valEl.textContent = missing ? 'NaN' : v.toFixed(2);
+      range.style.opacity = missing ? '.45' : '1';
+
+      const goLeft = missing ? true : v < 0.5;
+      edgeL.classList.toggle('on', goLeft);
+      edgeR.classList.toggle('on', !goLeft);
+      leafL.classList.toggle('on', goLeft);
+      leafR.classList.toggle('on', !goLeft);
+
+      const dx = goLeft ? -86 : 86;
+      const dy = 88;
+      token.style.transform = 'translate(' + dx + 'px, ' + dy + 'px)';
+
+      if (missing) {
+        result.innerHTML = tr(goLeft ? 'missing.nanLeft' : 'missing.nanRight');
+      } else {
+        result.innerHTML = tr(goLeft ? 'missing.valLeft' : 'missing.valRight', { v: v.toFixed(2) });
+      }
+    }
+
+    range.addEventListener('input', update);
+    nanBox.addEventListener('change', update);
+    update();
+    onLangChange(update);
+
+    const compare = $('.train-compare');
+    if (compare) {
+      if ('IntersectionObserver' in window) {
+        const io = new IntersectionObserver(entries => {
+          entries.forEach(entry => {
+            if (entry.isIntersecting) {
+              compare.classList.add('show');
+              io.disconnect();
+            }
+          });
+        }, { threshold: 0.35 });
+        io.observe(compare);
+      } else {
+        compare.classList.add('show');
+      }
+    }
+  }
+
+  /* ============================================================
+     05 · SHAP additive demo
+     ============================================================ */
+  function initShapDemo() {
+    const demo = $('#shapDemo');
+    if (!demo) return;
+    if ('IntersectionObserver' in window) {
+      const io = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) {
+            demo.classList.add('show');
+            io.disconnect();
+          }
+        });
+      }, { threshold: 0.35 });
+      io.observe(demo);
+    } else {
+      demo.classList.add('show');
+    }
+  }
+
+  /* ---------- boot ---------- */
+  bindLanguageSwitch();
+  applyI18nStatic();
+  initBoostDemo();
+  initPredictDemo();
+  initSplitDemo();
+  initMissingDemo();
+  initShapDemo();
+})();
+</script>
+</body>
+</html>

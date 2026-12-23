@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 func TestDenseMatFromLibsvm(t *testing.T) {

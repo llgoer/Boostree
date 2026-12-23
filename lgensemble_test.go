@@ -1,4 +1,4 @@
-package leaves
+package boostree
 
 import (
 	"bufio"
@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dmitryikh/leaves/mat"
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/mat"
+	"github.com/llgoer/boostree/util"
 )
 
 func TestReadLGTree(t *testing.T) {

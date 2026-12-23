@@ -1,12 +1,15 @@
-package leaves
+package boostree
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 
-	"github.com/dmitryikh/leaves/internal/xgbin"
-	"github.com/dmitryikh/leaves/transformation"
+	"github.com/llgoer/boostree/internal/xgbin"
+	"github.com/llgoer/boostree/transformation"
+	"github.com/llgoer/boostree/xgb"
 )
 
 func xgSplitIndex(origNode *xgbin.Node) uint32 {
@@ -22,7 +25,7 @@ func xgIsLeaf(origNode *xgbin.Node) bool {
 }
 
 func xgTreeFromTreeModel(origTree *xgbin.TreeModel, numFeatures uint32) (lgTree, error) {
-	t := lgTree{}
+	t := lgTree{strictLess: true}
 
 	if origTree.Param.NumFeature > int32(numFeatures) {
 		return t, fmt.Errorf(
@@ -132,8 +135,48 @@ func xgTreeFromTreeModel(origTree *xgbin.TreeModel, numFeatures uint32) (lgTree,
 	return t, nil
 }
 
-// XGEnsembleFromReader reads XGBoost model from `reader`. Works with 'gbtree' and 'dart' models
+// XGEnsembleFromReader reads an XGBoost model from `reader`. It supports both
+// legacy binary models and modern JSON/UBJSON models (the latter are detected
+// automatically and delegated to the xgb package). Works with 'gbtree' and
+// 'dart' models.
 func XGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensemble, error) {
+	peek, err := reader.Peek(1)
+	if err != nil {
+		return nil, err
+	}
+	first := peek[0]
+	if first == '{' || first == 0x08 || first == ' ' || first == '\t' || first == '\r' || first == '\n' {
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, err
+		}
+		if looksLikeModernXGB(data) {
+			model, err := xgb.LoadBytes(data)
+			if err != nil {
+				return nil, err
+			}
+			return newNativeEnsemble(model, loadTransformation)
+		}
+		return xgEnsembleFromReaderBinary(bufio.NewReader(bytes.NewReader(data)), loadTransformation)
+	}
+	return xgEnsembleFromReaderBinary(reader, loadTransformation)
+}
+
+func looksLikeModernXGB(data []byte) bool {
+	for _, b := range data {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			// JSON and UBJSON start with '{'. ONNX protobuf models start with
+			// ModelProto.ir_version (field 1, varint key 0x08).
+			return b == '{' || b == 0x08
+		}
+	}
+	return false
+}
+
+func xgEnsembleFromReaderBinary(reader *bufio.Reader, loadTransformation bool) (*Ensemble, error) {
 	e := &xgEnsemble{}
 
 	// reading header info
@@ -153,6 +196,7 @@ func XGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 		return nil, fmt.Errorf("zero number of features")
 	}
 	e.MaxFeatureIdx = int(header.Param.NumFeatures) - 1
+	e.nFeatures = int(header.Param.NumFeatures)
 	e.BaseScore = float64(header.Param.BaseScore)
 
 	// reading gbtree
@@ -222,7 +266,7 @@ func XGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 	}
 
 	var transform transformation.Transform
-	transform = &transformation.TransformRaw{e.nRawOutputGroups}
+	transform = &transformation.TransformRaw{NumOutputGroups: e.nRawOutputGroups}
 	if loadTransformation {
 		if header.NameObj == "binary:logistic" {
 			transform = &transformation.TransformLogistic{}

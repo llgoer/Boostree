@@ -1,12 +1,11 @@
-package leaves
+package boostree
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"sync"
 
-	"github.com/dmitryikh/leaves/transformation"
+	"github.com/llgoer/boostree/transformation"
 )
 
 // BatchSize for parallel task
@@ -30,16 +29,53 @@ type Ensemble struct {
 	transform transformation.Transform
 }
 
-func (e *Ensemble) predictInnerAndTransform(fvals []float64, nEstimators int, predictions []float64, startIndex int) {
-	if e.Transformation().Type() == transformation.Raw {
-		e.predictInner(fvals, nEstimators, predictions, startIndex)
-	} else if e.Transformation().Type() == transformation.LeafIndex {
-		e.predictLeafIndicesInner(fvals, nEstimators, predictions, startIndex)
+type ensembleRawScratch struct {
+	buf []float64
+	out [8]float64
+}
+
+var ensembleRawScratchPool = sync.Pool{
+	New: func() any { return &ensembleRawScratch{buf: make([]float64, 8)} },
+}
+
+func (e *Ensemble) needsRawScratch() bool {
+	switch e.Transformation().Type() {
+	case transformation.Raw, transformation.LeafIndex:
+		return false
+	default:
+		return true
+	}
+}
+
+func (e *Ensemble) acquireRawScratch() (*ensembleRawScratch, []float64) {
+	sc := ensembleRawScratchPool.Get().(*ensembleRawScratch)
+	n := e.NRawOutputGroups()
+	if cap(sc.buf) < n {
+		sc.buf = make([]float64, n)
 	} else {
-		// TODO: avoid allocation here
-		rawPredictions := make([]float64, e.NRawOutputGroups())
+		sc.buf = sc.buf[:n]
+	}
+	return sc, sc.buf
+}
+
+func (e *Ensemble) predictInnerAndTransform(fvals []float64, nEstimators int, predictions []float64, startIndex int, rawScratch []float64) error {
+	switch e.Transformation().Type() {
+	case transformation.Raw:
+		e.predictInner(fvals, nEstimators, predictions, startIndex)
+		return nil
+	case transformation.LeafIndex:
+		e.predictLeafIndicesInner(fvals, nEstimators, predictions, startIndex)
+		return nil
+	default:
+		n := e.NRawOutputGroups()
+		rawPredictions := rawScratch
+		if cap(rawPredictions) < n {
+			rawPredictions = make([]float64, n)
+		} else {
+			rawPredictions = rawPredictions[:n]
+		}
 		e.predictInner(fvals, nEstimators, rawPredictions, 0)
-		e.transform.Transform(rawPredictions, predictions, startIndex)
+		return e.transform.Transform(rawPredictions, predictions, startIndex)
 	}
 }
 
@@ -68,9 +104,15 @@ func (e *Ensemble) PredictSingle(fvals []float64, nEstimators int) float64 {
 	if err != nil {
 		return 0.0
 	}
-	ret := [1]float64{0.0}
-
-	e.predictInnerAndTransform(fvals, nEstimators, ret[:], 0)
+	sc, rawScratch := e.acquireRawScratch()
+	defer ensembleRawScratchPool.Put(sc)
+	if !e.needsRawScratch() {
+		rawScratch = nil
+	}
+	ret := sc.out[:1]
+	if err := e.predictInnerAndTransform(fvals, nEstimators, ret, 0, rawScratch); err != nil {
+		return 0.0
+	}
 	return ret[0]
 }
 
@@ -91,8 +133,13 @@ func (e *Ensemble) Predict(fvals []float64, nEstimators int, predictions []float
 		return err
 	}
 
-	e.predictInnerAndTransform(fvals, nEstimators, predictions, 0)
-	return nil
+	var sc *ensembleRawScratch
+	var rawScratch []float64
+	if e.needsRawScratch() {
+		sc, rawScratch = e.acquireRawScratch()
+		defer ensembleRawScratchPool.Put(sc)
+	}
+	return e.predictInnerAndTransform(fvals, nEstimators, predictions, 0, rawScratch)
 }
 
 // PredictCSR calculates predictions from ensemble. `indptr`, `cols`, `vals`
@@ -116,43 +163,50 @@ func (e *Ensemble) PredictCSR(indptr []int, cols []int, vals []float64, predicti
 		// single thread calculations
 		fvals := make([]float64, e.NFeatures())
 		e.resetFVals(fvals)
-		e.predictCSRInner(indptr, cols, vals, 0, len(indptr)-1, predictions, nEstimators, fvals)
-		return nil
+		var sc *ensembleRawScratch
+		var rawScratch []float64
+		if e.needsRawScratch() {
+			sc, rawScratch = e.acquireRawScratch()
+			defer ensembleRawScratchPool.Put(sc)
+		}
+		return e.predictCSRInner(indptr, cols, vals, 0, len(indptr)-1, predictions, nEstimators, fvals, rawScratch)
 	}
 	if nThreads > runtime.GOMAXPROCS(0) || nThreads < 1 {
 		nThreads = runtime.GOMAXPROCS(0)
 	}
-	nBatches := int(math.Ceil(float64(nRows) / BatchSize))
-	if nThreads > nBatches {
-		nThreads = nBatches
+	if nThreads > nRows {
+		nThreads = nRows
 	}
-	tasks := make(chan int)
-
+	var errOnce sync.Once
+	var firstErr error
 	wg := sync.WaitGroup{}
-	for i := 0; i < nThreads; i++ {
+	for w := 0; w < nThreads; w++ {
+		startIndex := w * nRows / nThreads
+		endIndex := (w + 1) * nRows / nThreads
+		if startIndex == endIndex {
+			continue
+		}
 		wg.Add(1)
-		go func() {
+		go func(startIndex, endIndex, nEstimators int) {
 			defer wg.Done()
 			fvals := make([]float64, e.NFeatures())
 			e.resetFVals(fvals)
-			for startIndex := range tasks {
-				endIndex := startIndex + BatchSize
-				if endIndex > nRows {
-					endIndex = nRows
-				}
-
-				e.predictCSRInner(indptr, cols, vals, startIndex, endIndex, predictions, nEstimators, fvals)
+			var sc *ensembleRawScratch
+			var rawScratch []float64
+			if e.needsRawScratch() {
+				sc, rawScratch = e.acquireRawScratch()
 			}
-		}()
+			err := e.predictCSRInner(indptr, cols, vals, startIndex, endIndex, predictions, nEstimators, fvals, rawScratch)
+			if sc != nil {
+				ensembleRawScratchPool.Put(sc)
+			}
+			if err != nil {
+				errOnce.Do(func() { firstErr = err })
+			}
+		}(startIndex, endIndex, nEstimators)
 	}
-
-	// feed the queue
-	for i := 0; i < nBatches; i++ {
-		tasks <- i * BatchSize
-	}
-	close(tasks)
 	wg.Wait()
-	return nil
+	return firstErr
 }
 
 func (e *Ensemble) predictCSRInner(
@@ -164,7 +218,8 @@ func (e *Ensemble) predictCSRInner(
 	predictions []float64,
 	nEstimators int,
 	fvals []float64,
-) {
+	rawScratch []float64,
+) error {
 	for i := startIndex; i < endIndex; i++ {
 		start := indptr[i]
 		end := indptr[i+1]
@@ -174,9 +229,12 @@ func (e *Ensemble) predictCSRInner(
 			}
 		}
 
-		e.predictInnerAndTransform(fvals, nEstimators, predictions, i*e.NOutputGroups())
+		if err := e.predictInnerAndTransform(fvals, nEstimators, predictions, i*e.NOutputGroups(), rawScratch); err != nil {
+			return err
+		}
 		e.resetFVals(fvals)
 	}
+	return nil
 }
 
 // PredictDense calculates predictions from ensemble. `vals`, `rows`, `cols`
@@ -207,45 +265,59 @@ func (e *Ensemble) PredictDense(
 
 	if nRows <= BatchSize || nThreads == 0 || nThreads == 1 {
 		// single thread calculations
+		var sc *ensembleRawScratch
+		var rawScratch []float64
+		if e.needsRawScratch() {
+			sc, rawScratch = e.acquireRawScratch()
+			defer ensembleRawScratchPool.Put(sc)
+		}
 		for i := 0; i < nRows; i++ {
 			fvals := vals[i*ncols : (i+1)*ncols]
-			e.predictInnerAndTransform(fvals, nEstimators, predictions, i*e.NOutputGroups())
+			if err := e.predictInnerAndTransform(fvals, nEstimators, predictions, i*e.NOutputGroups(), rawScratch); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
 	if nThreads > runtime.GOMAXPROCS(0) || nThreads < 1 {
 		nThreads = runtime.GOMAXPROCS(0)
 	}
-	nBatches := int(math.Ceil(float64(nRows) / BatchSize))
-	if nThreads > nBatches {
-		nThreads = nBatches
+	if nThreads > nRows {
+		nThreads = nRows
 	}
-	tasks := make(chan int)
-
+	var errOnce sync.Once
+	var firstErr error
 	wg := sync.WaitGroup{}
-	for i := 0; i < nThreads; i++ {
+	for w := 0; w < nThreads; w++ {
+		startIndex := w * nRows / nThreads
+		endIndex := (w + 1) * nRows / nThreads
+		if startIndex == endIndex {
+			continue
+		}
 		wg.Add(1)
-		go func() {
+		go func(startIndex, endIndex, nEstimators int) {
 			defer wg.Done()
-			for startIndex := range tasks {
-				endIndex := startIndex + BatchSize
-				if endIndex > nRows {
-					endIndex = nRows
-				}
-				for i := startIndex; i < endIndex; i++ {
-					e.predictInnerAndTransform(vals[i*int(ncols):(i+1)*int(ncols)], nEstimators, predictions, i*e.NOutputGroups())
+			var sc *ensembleRawScratch
+			var rawScratch []float64
+			if e.needsRawScratch() {
+				sc, rawScratch = e.acquireRawScratch()
+			}
+			var err error
+			for i := startIndex; i < endIndex; i++ {
+				if err = e.predictInnerAndTransform(vals[i*int(ncols):(i+1)*int(ncols)], nEstimators, predictions, i*e.NOutputGroups(), rawScratch); err != nil {
+					break
 				}
 			}
-		}()
+			if sc != nil {
+				ensembleRawScratchPool.Put(sc)
+			}
+			if err != nil {
+				errOnce.Do(func() { firstErr = err })
+			}
+		}(startIndex, endIndex, nEstimators)
 	}
-
-	// feed the queue
-	for i := 0; i < nBatches; i++ {
-		tasks <- i * BatchSize
-	}
-	close(tasks)
 	wg.Wait()
-	return nil
+	return firstErr
 }
 
 // NEstimators returns number of estimators (trees) in ensemble (per group)
@@ -276,9 +348,12 @@ func (e *Ensemble) NFeatures() int {
 // NLeaves returns number of leaves in each tree of the ensemble. Returned
 // vector has size NRawOutputGroups() * NEstimators(). For example to get number
 // of leaves in group groupID for estimator estimatorID:
-//   NLeaves()[groupID*NEstimators() + estimatorID].
+//
+//	NLeaves()[groupID*NEstimators() + estimatorID].
+//
 // In case of NRawOutputGroups() == 1 (binary classification or regression):
-//   NLeaves()[estimatorID]
+//
+//	NLeaves()[estimatorID]
 func (e *Ensemble) NLeaves() []int {
 	return e.ensembleBaseInterface.NLeaves()
 }
@@ -296,12 +371,12 @@ func (e *Ensemble) Transformation() transformation.Transform {
 // EnsembleWithRawPredictions returns ensemble instance with TransformRaw (no
 // transformation functions will be applied to the model resulst)
 func (e *Ensemble) EnsembleWithRawPredictions() *Ensemble {
-	return &Ensemble{e, &transformation.TransformRaw{e.NRawOutputGroups()}}
+	return &Ensemble{e, &transformation.TransformRaw{NumOutputGroups: e.NRawOutputGroups()}}
 }
 
 // EnsembleWithLeafPredictions returns ensemble instance with TransformLeafIndex
 // (return trees indices instead of numerical values)
 func (e *Ensemble) EnsembleWithLeafPredictions() *Ensemble {
 	// each predictions will produce NRawOutputGroups() * NEstimators() values
-	return &Ensemble{e, &transformation.TransformLeafIndex{e.NRawOutputGroups() * e.NEstimators()}}
+	return &Ensemble{e, &transformation.TransformLeafIndex{NumOutputGroups: e.NRawOutputGroups() * e.NEstimators()}}
 }

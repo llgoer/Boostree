@@ -1,15 +1,15 @@
 ## 16.03.2019
 
-Transformation functions are introduced. Before this step `leaves` was able to output only raw predictions. Here is new bool option named `loadTransformation` adedd to all model load functions: `XGEnsembleFromReader`, `XGEnsembleFromFile`, `XGBLinearFromReader`, `XGBLinearFromFile`, `SKEnsembleFromReader`, `SKEnsembleFromFile`, `LGEnsembleFromJSON`, `LGEnsembleFromReader`, `LGEnsembleFromFile`.
+Transformation functions are introduced. Before this step Boostree was able to output only raw predictions. Here is new bool option named `loadTransformation` adedd to all model load functions: `XGEnsembleFromReader`, `XGEnsembleFromFile`, `XGBLinearFromReader`, `XGBLinearFromFile`, `SKEnsembleFromReader`, `SKEnsembleFromFile`, `LGEnsembleFromJSON`, `LGEnsembleFromReader`, `LGEnsembleFromFile`.
 
 For example, line:
 ```go
-model, err := leaves.LGEnsembleFromFile("lg_breast_cancer.model")
+model, err := boostree.LGEnsembleFromFile("lg_breast_cancer.model")
 ```
 
 Should be changed to:
 ```go
-model, err := leaves.LGEnsembleFromFile("lg_breast_cancer.model", false)
+model, err := boostree.LGEnsembleFromFile("lg_breast_cancer.model", false)
 ```
 
 if one wants to leave old behaviour.

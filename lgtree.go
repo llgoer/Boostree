@@ -1,9 +1,9 @@
-package leaves
+package boostree
 
 import (
 	"math"
 
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 const (
@@ -27,12 +27,28 @@ type lgNode struct {
 	Flags     uint8
 }
 
+// lgLinearLeaf is the per-leaf linear model stored by LightGBM linear trees
+// (is_linear=1): output = constValue + sum(coeff[i] * feature[features[i]]).
+// If any referenced feature is missing (NaN), LightGBM falls back to the
+// leaf's leaf_value.
+type lgLinearLeaf struct {
+	constValue float64
+	features   []uint32
+	coeffs     []float64
+}
+
 type lgTree struct {
 	nodes         []lgNode
 	leafValues    []float64
 	catBoundaries []uint32
 	catThresholds []uint32
 	nCategorical  uint32
+	// LightGBM 3.x/4.x linear trees.
+	isLinear     bool
+	linearLeaves []lgLinearLeaf
+	// strictLess selects XGBoost's strict '<' numerical comparison instead of
+	// LightGBM/sklearn's '<='.
+	strictLess bool
 }
 
 func (t *lgTree) numericalDecision(node *lgNode, fval float64) bool {
@@ -42,19 +58,24 @@ func (t *lgTree) numericalDecision(node *lgNode, fval float64) bool {
 	if ((node.Flags&missingZero > 0) && isZero(fval)) || ((node.Flags&missingNan > 0) && math.IsNaN(fval)) {
 		return node.Flags&defaultLeft > 0
 	}
-	// Note: LightGBM uses `<=`, but XGBoost uses `<`
+	if t.strictLess {
+		// XGBoost numerical splits are strict less-than.
+		return fval < node.Threshold
+	}
+	// LightGBM and scikit-learn use `<=`.
 	return fval <= node.Threshold
 }
 
 func (t *lgTree) categoricalDecision(node *lgNode, fval float64) bool {
-	ifval := int32(fval)
-	if ifval < 0 {
-		return false
-	} else if math.IsNaN(fval) {
+	if math.IsNaN(fval) {
 		if node.Flags&missingNan > 0 {
 			return false
 		}
-		ifval = 0
+		fval = 0
+	}
+	ifval := int32(fval)
+	if ifval < 0 {
+		return false
 	}
 	if node.Flags&catOneHot > 0 {
 		return int32(node.Threshold) == ifval
@@ -71,9 +92,31 @@ func (t *lgTree) decision(node *lgNode, fval float64) bool {
 	return t.numericalDecision(node, fval)
 }
 
+func (t *lgTree) leafOutput(leaf uint32, fvals []float64) float64 {
+	if !t.isLinear || int(leaf) >= len(t.linearLeaves) {
+		return t.leafValues[leaf]
+	}
+	ll := &t.linearLeaves[leaf]
+	out := ll.constValue
+	for i, feat := range ll.features {
+		if int(feat) >= len(fvals) {
+			return t.leafValues[leaf]
+		}
+		v := fvals[feat]
+		if math.IsNaN(v) {
+			// LightGBM falls back to leaf_value when a linear feature is missing.
+			return t.leafValues[leaf]
+		}
+		if i < len(ll.coeffs) {
+			out += ll.coeffs[i] * v
+		}
+	}
+	return out
+}
+
 func (t *lgTree) predict(fvals []float64) (float64, uint32) {
 	if len(t.nodes) == 0 {
-		return t.leafValues[0], 0
+		return t.leafOutput(0, fvals), 0
 	}
 	idx := uint32(0)
 	for {
@@ -81,12 +124,12 @@ func (t *lgTree) predict(fvals []float64) (float64, uint32) {
 		left := t.decision(node, fvals[node.Feature])
 		if left {
 			if node.Flags&leftLeaf > 0 {
-				return t.leafValues[node.Left], node.Left
+				return t.leafOutput(node.Left, fvals), node.Left
 			}
 			idx = node.Left
 		} else {
 			if node.Flags&rightLeaf > 0 {
-				return t.leafValues[node.Right], node.Right
+				return t.leafOutput(node.Right, fvals), node.Right
 			}
 			idx++
 		}

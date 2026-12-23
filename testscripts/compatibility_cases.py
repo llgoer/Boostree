@@ -86,8 +86,8 @@ np.savetxt('$data_filename', X_test, delimiter='\t')
 package main
 
 import (
-    "github.com/dmitryikh/leaves"
-    "github.com/dmitryikh/leaves/mat"
+    "github.com/llgoer/boostree"
+    "github.com/llgoer/boostree/mat"
 )
 
 func main() {
@@ -96,7 +96,7 @@ func main() {
         panic(err)
     }
 
-    model, err := leaves.LGEnsembleFromFile("$model_filename", false)
+    model, err := boostree.LGEnsembleFromFile("$model_filename", false)
     if err != nil {
         panic(err)
     }
@@ -156,8 +156,8 @@ datasets.dump_svmlight_file(X_test, y_test, '$data_filename')
 package main
 
 import (
-    "github.com/dmitryikh/leaves"
-    "github.com/dmitryikh/leaves/mat"
+    "github.com/llgoer/boostree"
+    "github.com/llgoer/boostree/mat"
 )
 
 func main() {
@@ -166,7 +166,7 @@ func main() {
 		panic(err)
 	}
 
-	model, err := leaves.LGEnsembleFromFile("$model_filename", false)
+	model, err := boostree.LGEnsembleFromFile("$model_filename", false)
 	if err != nil {
 		panic(err)
 	}
@@ -214,8 +214,8 @@ datasets.dump_svmlight_file(X_test, y_test, '$data_filename')
 package main
 
 import (
-    "github.com/dmitryikh/leaves"
-    "github.com/dmitryikh/leaves/mat"
+    "github.com/llgoer/boostree"
+    "github.com/llgoer/boostree/mat"
 )
 
 func main() {
@@ -224,7 +224,7 @@ func main() {
 		panic(err)
 	}
 
-	model, err := leaves.XGEnsembleFromFile("$model_filename", false)
+	model, err := boostree.XGEnsembleFromFile("$model_filename", false)
 	if err != nil {
 		panic(err)
 	}

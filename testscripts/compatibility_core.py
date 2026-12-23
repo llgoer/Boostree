@@ -277,8 +277,8 @@ class Case(abc.ABC):
                     fout.write(f"""
 module main
 
-require "github.com/dmitryikh/leaves" v0.0.0
-replace "github.com/dmitryikh/leaves" v0.0.0 => "{self.leaves_path}"
+require "github.com/llgoer/boostree" v0.0.0
+replace "github.com/llgoer/boostree" v0.0.0 => "{self.leaves_path}"
 """)
 
             self.logger.info(f'Build {script_filename}')
@@ -328,7 +328,7 @@ replace "github.com/dmitryikh/leaves" v0.0.0 => "{self.leaves_path}"
     def compare(self):
         """
         `compare` method is dedicated to compare output from python lib and
-        `leaves` code. `CompareError` will be raised if comparison failed
+        Boostree code. `CompareError` will be raised if comparison failed
         """
 
     @abc.abstractmethod

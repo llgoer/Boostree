@@ -3,7 +3,7 @@ package transformation
 import (
 	"fmt"
 
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 type TransformSoftmax struct {

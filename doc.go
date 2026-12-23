@@ -1,13 +1,13 @@
 /*
-Package leaves is pure Go implemetation of prediction part for GBRT (Gradient
-Boosting Regression Trees) models from popular frameworks.
+Package boostree is a high-performance, pure Go inference engine for GBRT
+(Gradient Boosting Regression Trees) models from popular frameworks.
 
 General
 All loaded models exibit the same interface from `Ensemble struct`. One can
 use method `Name` to get string representation of model origin. Possible name
 values are "lightgbm.gbdt", "lightgbm.rf", "xgboost.gbtree", "xgboost.gblinear", etc.
 
-LightGBM model
+# LightGBM model
 
 Example: binary classification
 
@@ -43,9 +43,9 @@ predict_breast_cancer_model.go:
 	import (
 		"fmt"
 
-		"github.com/dmitryikh/leaves"
-		"github.com/dmitryikh/leaves/mat"
-		"github.com/dmitryikh/leaves/util"
+		"github.com/llgoer/boostree"
+		"github.com/llgoer/boostree/mat"
+		"github.com/llgoer/boostree/util"
 	)
 
 	func main() {
@@ -56,7 +56,7 @@ predict_breast_cancer_model.go:
 		}
 
 		// loading model
-		model, err := leaves.LGEnsembleFromFile("lg_breast_cancer.model", true)
+		model, err := boostree.LGEnsembleFromFile("lg_breast_cancer.model", true)
 		if err != nil {
 			panic(err)
 		}
@@ -104,7 +104,7 @@ Output:
 	Transformation: logistic
 	Predictions the same!
 
-XGBoost Model
+# XGBoost Model
 
 example: Multiclass Classification
 
@@ -126,7 +126,7 @@ build_iris_model.py
 	}
 	n_estimators = 5
 	clf = xgb.train(params, xg_train, n_estimators)
-	# use output_margin=True because of `leaves` predictions are raw scores (before
+	# use output_margin=True because of Boostree predictions are raw scores (before
 	# transformation function)
 	y_pred = clf.predict(xg_test, output_margin=True)
 	# save the model in binary format
@@ -141,9 +141,9 @@ predict_iris_model.go:
 	import (
 		"fmt"
 
-		"github.com/dmitryikh/leaves"
-		"github.com/dmitryikh/leaves/mat"
-		"github.com/dmitryikh/leaves/util"
+		"github.com/llgoer/boostree"
+		"github.com/llgoer/boostree/mat"
+		"github.com/llgoer/boostree/util"
 	)
 
 	func main() {
@@ -154,7 +154,7 @@ predict_iris_model.go:
 		}
 
 		// loading model
-		model, err := leaves.XGEnsembleFromFile("xg_iris.model", false)
+		model, err := boostree.XGEnsembleFromFile("xg_iris.model", false)
 		if err != nil {
 			panic(err)
 		}
@@ -195,14 +195,13 @@ Output:
 	NEstimators: 5
 	Predictions the same! (mismatch = 0)
 
-Notes on XGBoost DART support
+# Notes on XGBoost DART support
 
 Please note that one must not provide nEstimators = 0 when predict with DART models from xgboost. For more details see xgboost's documentation.
 
-Notes on LightGBM DART support
+# Notes on LightGBM DART support
 
-Models trained with 'boosting_type': 'dart' options can be loaded with func `leaves.LGEnsembleFromFile`.
+Models trained with 'boosting_type': 'dart' options can be loaded with func `boostree.LGEnsembleFromFile`.
 But the name of the model (given by `Name()` method) will be 'lightgbm.gbdt', because LightGBM model format doesn't distinguish 'gbdt' and 'dart' models.
-
 */
-package leaves
+package boostree

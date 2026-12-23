@@ -1,12 +1,12 @@
-package leaves
+package boostree
 
 import (
 	"bufio"
 	"fmt"
 	"os"
 
-	"github.com/dmitryikh/leaves/internal/pickle"
-	"github.com/dmitryikh/leaves/transformation"
+	"github.com/llgoer/boostree/internal/pickle"
+	"github.com/llgoer/boostree/transformation"
 )
 
 func lgTreeFromSklearnDecisionTreeRegressor(tree pickle.SklearnDecisionTreeRegressor, scale float64, base float64) (lgTree, error) {
@@ -133,6 +133,7 @@ func SKEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 	}
 
 	e.MaxFeatureIdx = gbdt.MaxFeatures - 1
+	e.nFeatures = gbdt.MaxFeatures
 
 	nTrees := gbdt.NEstimators
 	if nTrees == 0 {
@@ -172,7 +173,7 @@ func SKEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 			base[k] = 0.0
 		}
 	}
-	return &Ensemble{e, &transformation.TransformRaw{e.nRawOutputGroups}}, nil
+	return &Ensemble{e, &transformation.TransformRaw{NumOutputGroups: e.nRawOutputGroups}}, nil
 }
 
 // SKEnsembleFromFile reads sklearn tree ensemble model from pickle file

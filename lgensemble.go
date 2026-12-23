@@ -1,20 +1,21 @@
-package leaves
+package boostree
 
 import (
-	"github.com/dmitryikh/leaves/util"
+	"github.com/llgoer/boostree/util"
 )
 
 // lgEnsemble is LightGBM model (ensemble of trees)
 type lgEnsemble struct {
 	Trees            []lgTree
 	MaxFeatureIdx    int
+	nFeatures        int
 	nRawOutputGroups int
 	// lgEnsemble suits for different models from different packages (ex., LightGBM gbrt & sklearn gbrt)
 	// name contains the origin of the model
 	name string
 	// averageOutput = true means that trees predictions should be averaged (like in random forest)
 	// NOTE: LightGBM original implementation always divides result by NEstimators() if average_output set.
-	// `leaves` implementation divides result by nEstimators (adjusted number of trees used for prediction)
+	// Boostree implementation divides result by nEstimators (adjusted number of trees used for prediction)
 	averageOutput bool
 }
 
@@ -27,6 +28,9 @@ func (e *lgEnsemble) NRawOutputGroups() int {
 }
 
 func (e *lgEnsemble) NFeatures() int {
+	if e.nFeatures > 0 {
+		return e.nFeatures
+	}
 	if e.MaxFeatureIdx > 0 {
 		return e.MaxFeatureIdx + 1
 	}

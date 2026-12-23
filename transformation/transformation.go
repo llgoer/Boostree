@@ -24,8 +24,11 @@ const (
 	// Exponential is a TransformType that apply exponential function in order to obtain
 	// positive predictions
 	Exponential TransformType = 4
+	// Custom is a TransformType for objective transforms not represented by a
+	// built-in TransformType (for example XGBoost's hinge or log1p transforms).
+	Custom TransformType = 5
 
-	Last TransformType = 4
+	Last TransformType = 5
 )
 
 func (t TransformType) Name() string {
@@ -34,6 +37,8 @@ func (t TransformType) Name() string {
 		"logistic",
 		"softmax",
 		"leaf_index",
+		"exponential",
+		"custom",
 	}
 	if t < Raw || t > Last {
 		return "unknown"

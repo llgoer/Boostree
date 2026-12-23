@@ -1,4 +1,4 @@
-package leaves
+package boostree
 
 // xgLinear is XGBoost model (gblinear)
 type xgLinear struct {
@@ -43,7 +43,11 @@ func (e *xgLinear) predictInner(fvals []float64, nIterations int, predictions []
 }
 
 func (e *xgLinear) predictLeafIndicesInner(fvals []float64, nEstimators int, predictions []float64, startIndex int) {
-	// TODO: may be we should return an error here
+	// gblinear has no trees; keep the output deterministic for the leaf-index API.
+	nResults := e.nRawOutputGroups * nEstimators
+	for k := 0; k < nResults && startIndex+k < len(predictions); k++ {
+		predictions[startIndex+k] = 0.0
+	}
 }
 
 func (e *xgLinear) resetFVals(fvals []float64) {
