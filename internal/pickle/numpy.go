@@ -413,6 +413,7 @@ func (d *NumpyDType) Reduce(reduce Reduce) error {
 		d.LittleEndinan = d.Endian != ">"
 		d.Type = typeStr[1:]
 	}
+	d.Itemsize = typeItemsize(d.Type)
 	align, err := toBool(reduce.Args[1])
 	if err != nil {
 		return err
@@ -584,19 +585,20 @@ func typeItemsize(t string) int {
 	if len(t) == 0 {
 		return 0
 	}
-	if t[0] == 'V' || t[0] == 'S' || t[0] == 'U' {
-		var n int
-		if _, err := fmt.Sscanf(t[1:], "%d", &n); err == nil {
-			return n
-		}
-	}
-	if len(t) >= 2 {
-		switch t[0] {
-		case 'i', 'u', 'f', 'c', 'O', 'b':
-			var n int
-			if _, err := fmt.Sscanf(t[1:], "%d", &n); err == nil && n > 0 {
-				return n
+	switch t[0] {
+	case 'i', 'u', 'f', 'c', 'O', 'b', 'V', 'S', 'U':
+		n := 0
+		digits := false
+		for i := 1; i < len(t); i++ {
+			c := t[i]
+			if c < '0' || c > '9' {
+				break
 			}
+			n = n*10 + int(c-'0')
+			digits = true
+		}
+		if digits && n > 0 {
+			return n
 		}
 	}
 	switch t {

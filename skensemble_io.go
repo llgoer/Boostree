@@ -159,6 +159,7 @@ func buildGBDTEnsemble(model *pickle.SklearnGradientBoosting, opts SKLoadOptions
 		return nil, fmt.Errorf("invalid learning_rate %v", model.LearningRate)
 	}
 	e := newSkEnsemble(skKindGBDT)
+	e.float32Input = true
 	e.name = "sklearn.ensemble." + model.ClassName
 	e.nEstimators = nEstimators
 	e.nGroups = nGroups
@@ -453,6 +454,7 @@ func applyMultinomialLink(probs []float64) []float64 {
 
 func buildDecisionTreeEnsemble(model *pickle.SklearnDecisionTreeRegressor, opts SKLoadOptions) (*Ensemble, error) {
 	e := newSkEnsemble(skKindDecisionTreeRegressor)
+	e.float32Input = true
 	if model.IsClassifier {
 		e.kind = skKindDecisionTreeClassifier
 	}
@@ -473,6 +475,7 @@ func buildForestEnsemble(model *pickle.SklearnForest, opts SKLoadOptions) (*Ense
 		return nil, fmt.Errorf("forest has no estimators")
 	}
 	e := newSkEnsemble(skKindForestRegressor)
+	e.float32Input = true
 	if model.IsClassifier {
 		e.kind = skKindForestClassifier
 	}

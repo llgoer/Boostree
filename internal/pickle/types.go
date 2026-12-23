@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"sync"
 )
 
 // None is python None
@@ -148,16 +149,42 @@ func toBytes(obj interface{}, length int) ([]byte, error) {
 	return b, nil
 }
 
+var (
+	internMu  sync.RWMutex
+	internMap = make(map[string]string)
+)
+
+func internBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	internMu.RLock()
+	if s, ok := internMap[string(b)]; ok {
+		internMu.RUnlock()
+		return s
+	}
+	internMu.RUnlock()
+	s := string(b)
+	internMu.Lock()
+	if existing, ok := internMap[s]; ok {
+		internMu.Unlock()
+		return existing
+	}
+	internMap[s] = s
+	internMu.Unlock()
+	return s
+}
+
 func toString(obj interface{}) (string, error) {
 	switch x := obj.(type) {
 	case string:
 		return x, nil
 	case Unicode:
-		return string(x), nil
+		return internBytes(x), nil
 	case Bytes:
-		return string(x), nil
+		return internBytes(x), nil
 	case []byte:
-		return string(x), nil
+		return internBytes(x), nil
 	default:
 		return "", fmt.Errorf("expected string (got %T)", obj)
 	}

@@ -17,6 +17,7 @@
   - 支持 `DecisionTree*`、`ExtraTree*`、`RandomForest*`、`ExtraTrees*`，包括 scikit-learn 1.10 类别 bitset/hash 分裂与 OrdinalEncoder 类别预处理。
   - 支持 `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor`：类别特征、缺失值路由、baseline 预测与 link 转换。
   - 新增 `SKLoadOptions` / `SKEnsembleFrom*WithOptions`，以及基于 scikit-learn 1.10.0 和 NumPy 2.5.5 生成的 protocol 0/4/5 兼容性测试数据。
+  - 优化 scikit-learn 推理性能：24 字节紧凑树节点、预缩放叶子值、无 NaN/float32 快速路径、行缓冲区池化、单输出快速路径，以及低分配的 pickle/dtype 解码。
 
 ## v20261223
 

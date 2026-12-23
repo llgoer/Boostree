@@ -205,3 +205,29 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+def generate_bench():
+    """Generate larger models used by Go benchmarks."""
+    rng = np.random.RandomState(123)
+    Xb = rng.randn(400, 12).astype(np.float64)
+    yb = (Xb[:, 0] + 0.7 * Xb[:, 3] - 0.5 * Xb[:, 5] + 0.2 * rng.randn(400) > 0).astype(int)
+    gb = GradientBoostingClassifier(
+        n_estimators=60, max_depth=3, learning_rate=0.05, random_state=1,
+    ).fit(Xb, yb)
+    with open(os.path.join(OUT, "bench_gbdt.model"), "wb") as f:
+        pickle.dump(gb, f, protocol=4)
+    rf = RandomForestClassifier(
+        n_estimators=32, max_depth=4, random_state=1,
+    ).fit(Xb, yb)
+    with open(os.path.join(OUT, "bench_rf.model"), "wb") as f:
+        pickle.dump(rf, f, protocol=4)
+    hgb = HistGradientBoostingClassifier(
+        max_iter=40, max_depth=3, max_leaf_nodes=15, learning_rate=0.1, random_state=1,
+    ).fit(Xb, yb)
+    with open(os.path.join(OUT, "bench_hgb.model"), "wb") as f:
+        pickle.dump(hgb, f, protocol=4)
+    print("generated benchmark models in", OUT)
+
+
+if __name__ == "__main__" and os.environ.get("BOOSTREE_GENERATE_BENCH"):
+    generate_bench()

@@ -410,23 +410,25 @@ loop:
 		case opEmptyTuple:
 			d.machine.push(Tuple{})
 		case opTuple1:
-			a, err := d.popN(1)
-			if err != nil {
-				return nil, err
+			if len(d.machine.stack) < 1 {
+				return nil, fmt.Errorf("pickle: stack underflow")
 			}
-			d.machine.push(Tuple{a[0]})
+			d.machine.push(Tuple{d.machine.pop()})
 		case opTuple2:
-			a, err := d.popN(2)
-			if err != nil {
-				return nil, err
+			if len(d.machine.stack) < 2 {
+				return nil, fmt.Errorf("pickle: stack underflow")
 			}
-			d.machine.push(Tuple{a[0], a[1]})
+			b := d.machine.pop()
+			a := d.machine.pop()
+			d.machine.push(Tuple{a, b})
 		case opTuple3:
-			a, err := d.popN(3)
-			if err != nil {
-				return nil, err
+			if len(d.machine.stack) < 3 {
+				return nil, fmt.Errorf("pickle: stack underflow")
 			}
-			d.machine.push(Tuple{a[0], a[1], a[2]})
+			c := d.machine.pop()
+			b := d.machine.pop()
+			a := d.machine.pop()
+			d.machine.push(Tuple{a, b, c})
 		case opList:
 			objs := d.machine.popMark()
 			d.machine.push(append(List{}, objs...))
@@ -658,19 +660,25 @@ func (d *Decoder) readByte() (byte, error) {
 }
 
 func (d *Decoder) readUint32() (uint32, error) {
-	buf, err := d.readExact(4)
-	if err != nil {
+	var buf [4]byte
+	if _, err := io.ReadFull(d.reader, buf[:]); err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint32(buf), nil
+	if err := d.countBytes(4); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(buf[:]), nil
 }
 
 func (d *Decoder) readUint64() (uint64, error) {
-	buf, err := d.readExact(8)
-	if err != nil {
+	var buf [8]byte
+	if _, err := io.ReadFull(d.reader, buf[:]); err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint64(buf), nil
+	if err := d.countBytes(8); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(buf[:]), nil
 }
 
 func (d *Decoder) readLine() ([]byte, error) {

@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     link transforms.
   - `SKLoadOptions` / `SKEnsembleFrom*WithOptions` and protocol-0/4/5 golden
     fixtures generated with scikit-learn 1.10.0 and NumPy 2.5.5.
+  - Performance optimizations for sklearn inference: compact 24-byte tree nodes,
+    pre-scaled leaf values, NaN-free/float32 fast paths, pooled row buffers,
+    single-output fast paths, and lower-allocation pickle/dtype decoding.
 
 ## v20261223
 
