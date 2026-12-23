@@ -3,6 +3,7 @@ package boostree
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"sync"
 
 	"github.com/llgoer/boostree/transformation"
@@ -24,12 +25,18 @@ type xgNativeEnsemble struct {
 	mappingBase     []int
 	leafCounts      []int
 	pool            sync.Pool
+	batchPool       sync.Pool
 }
 
 type xgNativeScratch struct {
 	fvals []float32
 	raw   []float32
 	leaf  []float32
+}
+
+type xgNativeBatchScratch struct {
+	in32  []float32
+	raw32 []float32
 }
 
 func newNativeEnsemble(m *xgb.Model, loadTransformation bool) (*Ensemble, error) {
@@ -42,6 +49,7 @@ func newNativeEnsemble(m *xgb.Model, loadTransformation bool) (*Ensemble, error)
 		rawOutputGroups: m.OutputGroups(),
 	}
 	e.pool.New = func() any { return &xgNativeScratch{} }
+	e.batchPool.New = func() any { return &xgNativeBatchScratch{} }
 
 	if m.BoosterName == "gblinear" {
 		e.nEstimators = 1
@@ -190,6 +198,158 @@ func (e *xgNativeEnsemble) fillFeatureScratch(fvals []float64, sc *xgNativeScrat
 			sc.fvals[i] = float32(math.NaN())
 		}
 	}
+}
+
+func (e *xgNativeEnsemble) batchWorkers(rows, nThreads int) int {
+	if rows <= BatchSize || nThreads == 0 || nThreads == 1 {
+		return 1
+	}
+	if nThreads > runtime.GOMAXPROCS(0) || nThreads < 1 {
+		nThreads = runtime.GOMAXPROCS(0)
+	}
+	if nThreads > rows {
+		nThreads = rows
+	}
+	if nThreads < 1 {
+		nThreads = 1
+	}
+	return nThreads
+}
+
+func (e *xgNativeEnsemble) predictRawCSRBatch(indptr, cols []int, vals []float64, out []float64, nEstimators, nThreads int) error {
+	rows := len(indptr) - 1
+	if rows <= 0 {
+		return nil
+	}
+	sc := e.batchPool.Get().(*xgNativeBatchScratch)
+	defer e.batchPool.Put(sc)
+	if cap(sc.in32) < len(vals) {
+		sc.in32 = make([]float32, len(vals))
+	} else {
+		sc.in32 = sc.in32[:len(vals)]
+	}
+	for i, v := range vals {
+		sc.in32[i] = float32(v)
+	}
+	need := rows * e.rawOutputGroups
+	if cap(sc.raw32) < need {
+		sc.raw32 = make([]float32, need)
+	} else {
+		sc.raw32 = sc.raw32[:need]
+	}
+	opt := e.predictOptions(nEstimators)
+	opt.Workers = e.batchWorkers(rows, nThreads)
+	if err := e.model.PredictRawCSR(indptr, cols, sc.in32, rows, e.nFeatures, sc.raw32, opt); err != nil {
+		return err
+	}
+	for i, v := range sc.raw32 {
+		out[i] = float64(v)
+	}
+	return nil
+}
+
+func (e *xgNativeEnsemble) predictRawDenseBatch(vals []float64, rows, cols int, out []float64, nEstimators, nThreads int) error {
+	if rows <= 0 {
+		return nil
+	}
+	sc := e.batchPool.Get().(*xgNativeBatchScratch)
+	defer e.batchPool.Put(sc)
+	needIn := rows * e.nFeatures
+	if cap(sc.in32) < needIn {
+		sc.in32 = make([]float32, needIn)
+	} else {
+		sc.in32 = sc.in32[:needIn]
+	}
+	for r := 0; r < rows; r++ {
+		src := vals[r*cols : (r+1)*cols]
+		dst := sc.in32[r*e.nFeatures : (r+1)*e.nFeatures]
+		for c := 0; c < e.nFeatures; c++ {
+			dst[c] = float32(src[c])
+		}
+	}
+	need := rows * e.rawOutputGroups
+	if cap(sc.raw32) < need {
+		sc.raw32 = make([]float32, need)
+	} else {
+		sc.raw32 = sc.raw32[:need]
+	}
+	opt := e.predictOptions(nEstimators)
+	opt.Workers = e.batchWorkers(rows, nThreads)
+	if err := e.model.PredictRaw(sc.in32, rows, e.nFeatures, sc.raw32, opt); err != nil {
+		return err
+	}
+	for i, v := range sc.raw32 {
+		out[i] = float64(v)
+	}
+	return nil
+}
+
+func (e *xgNativeEnsemble) predictCSRBatch(indptr, cols []int, vals []float64, out []float64, nEstimators, nThreads int) error {
+	rows := len(indptr) - 1
+	if rows <= 0 {
+		return nil
+	}
+	sc := e.batchPool.Get().(*xgNativeBatchScratch)
+	defer e.batchPool.Put(sc)
+	if cap(sc.in32) < len(vals) {
+		sc.in32 = make([]float32, len(vals))
+	} else {
+		sc.in32 = sc.in32[:len(vals)]
+	}
+	for i, v := range vals {
+		sc.in32[i] = float32(v)
+	}
+	need := rows * e.model.TransformedOutputGroups()
+	if cap(sc.raw32) < need {
+		sc.raw32 = make([]float32, need)
+	} else {
+		sc.raw32 = sc.raw32[:need]
+	}
+	opt := e.predictOptions(nEstimators)
+	opt.Workers = e.batchWorkers(rows, nThreads)
+	if err := e.model.PredictCSR(indptr, cols, sc.in32, rows, e.nFeatures, sc.raw32, opt); err != nil {
+		return err
+	}
+	for i, v := range sc.raw32 {
+		out[i] = float64(v)
+	}
+	return nil
+}
+
+func (e *xgNativeEnsemble) predictDenseBatch(vals []float64, rows, cols int, out []float64, nEstimators, nThreads int) error {
+	if rows <= 0 {
+		return nil
+	}
+	sc := e.batchPool.Get().(*xgNativeBatchScratch)
+	defer e.batchPool.Put(sc)
+	needIn := rows * e.nFeatures
+	if cap(sc.in32) < needIn {
+		sc.in32 = make([]float32, needIn)
+	} else {
+		sc.in32 = sc.in32[:needIn]
+	}
+	for r := 0; r < rows; r++ {
+		src := vals[r*cols : (r+1)*cols]
+		dst := sc.in32[r*e.nFeatures : (r+1)*e.nFeatures]
+		for c := 0; c < e.nFeatures; c++ {
+			dst[c] = float32(src[c])
+		}
+	}
+	need := rows * e.model.TransformedOutputGroups()
+	if cap(sc.raw32) < need {
+		sc.raw32 = make([]float32, need)
+	} else {
+		sc.raw32 = sc.raw32[:need]
+	}
+	opt := e.predictOptions(nEstimators)
+	opt.Workers = e.batchWorkers(rows, nThreads)
+	if err := e.model.Predict(sc.in32, rows, e.nFeatures, sc.raw32, opt); err != nil {
+		return err
+	}
+	for i, v := range sc.raw32 {
+		out[i] = float64(v)
+	}
+	return nil
 }
 
 func (e *xgNativeEnsemble) predictInner(fvals []float64, nEstimators int, predictions []float64, startIndex int) {

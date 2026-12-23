@@ -181,6 +181,71 @@ func TestXGEnsembleModernMultiClass(t *testing.T) {
 	}
 }
 
+func TestXGEnsembleModernBatchFastPath(t *testing.T) {
+	rawModel, err := XGEnsembleFromReader(bufio.NewReader(strings.NewReader(nativeLogisticJSON)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := XGEnsembleFromReader(bufio.NewReader(strings.NewReader(nativeLogisticJSON)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rows = 40
+	const cols = 2 // extra column must be ignored, matching legacy PredictDense semantics
+	dense := make([]float64, rows*cols)
+	indptr := make([]int, rows+1)
+	var csrCols []int
+	var csrVals []float64
+	for r := 0; r < rows; r++ {
+		v := float64(r % 2)
+		dense[r*cols] = v
+		dense[r*cols+1] = float64(r)
+		indptr[r] = len(csrCols)
+		// Leave odd rows empty to exercise missing-value handling too.
+		if r%2 == 1 {
+			csrCols = append(csrCols, 0)
+			csrVals = append(csrVals, v)
+		}
+	}
+	indptr[rows] = len(csrCols)
+
+	rawDense := make([]float64, rows)
+	if err := rawModel.PredictDense(dense, rows, cols, rawDense, 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	rawCSR := make([]float64, rows)
+	if err := rawModel.PredictCSR(indptr, csrCols, csrVals, rawCSR, 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	rawWant := math.Log(0.2/(1-0.2)) + 0.5
+	for r := 0; r < rows; r++ {
+		if math.Abs(rawDense[r]-rawWant) > 1e-6 {
+			t.Fatalf("rawDense[%d]=%v want %v", r, rawDense[r], rawWant)
+		}
+		if math.Abs(rawCSR[r]-rawWant) > 1e-6 {
+			t.Fatalf("rawCSR[%d]=%v want %v", r, rawCSR[r], rawWant)
+		}
+	}
+
+	preds := make([]float64, rows)
+	if err := model.PredictDense(dense, rows, cols, preds, 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	predsCSR := make([]float64, rows)
+	if err := model.PredictCSR(indptr, csrCols, csrVals, predsCSR, 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	wantProb := sigmoidRef(rawWant)
+	for r := 0; r < rows; r++ {
+		if math.Abs(preds[r]-wantProb) > 1e-6 {
+			t.Fatalf("preds[%d]=%v want %v", r, preds[r], wantProb)
+		}
+		if math.Abs(predsCSR[r]-wantProb) > 1e-6 {
+			t.Fatalf("predsCSR[%d]=%v want %v", r, predsCSR[r], wantProb)
+		}
+	}
+}
+
 func TestNativeEnsembleBestIterationDefault(t *testing.T) {
 	model, err := XGEnsembleFromReader(bufio.NewReader(strings.NewReader(nativeBestIterationJSON)), true)
 	if err != nil {

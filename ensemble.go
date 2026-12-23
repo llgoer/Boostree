@@ -23,6 +23,23 @@ type ensembleBaseInterface interface {
 	resetFVals(fvals []float64)
 }
 
+// Optional batch fast paths for ensembles backed by a vectorized runtime.
+type ensembleRawCSRBatchPredictor interface {
+	predictRawCSRBatch(indptr, cols []int, vals []float64, out []float64, nEstimators, nThreads int) error
+}
+
+type ensembleRawDenseBatchPredictor interface {
+	predictRawDenseBatch(vals []float64, rows, cols int, out []float64, nEstimators, nThreads int) error
+}
+
+type ensembleTransformedCSRBatchPredictor interface {
+	predictCSRBatch(indptr, cols []int, vals []float64, out []float64, nEstimators, nThreads int) error
+}
+
+type ensembleTransformedDenseBatchPredictor interface {
+	predictDenseBatch(vals []float64, rows, cols int, out []float64, nEstimators, nThreads int) error
+}
+
 // Ensemble is a common wrapper for all models
 type Ensemble struct {
 	ensembleBaseInterface
@@ -158,6 +175,22 @@ func (e *Ensemble) PredictCSR(indptr []int, cols []int, vals []float64, predicti
 	if err != nil {
 		return err
 	}
+	if nRows > 0 && e.Transformation().Type() != transformation.LeafIndex {
+		if e.Transformation().Type() == transformation.Raw {
+			if bp, ok := e.ensembleBaseInterface.(ensembleRawCSRBatchPredictor); ok {
+				return bp.predictRawCSRBatch(indptr, cols, vals, predictions, nEstimators, nThreads)
+			}
+		} else {
+			if _, ok := e.transform.(*xgObjectiveTransform); ok {
+				if bp, ok := e.ensembleBaseInterface.(ensembleTransformedCSRBatchPredictor); ok {
+					return bp.predictCSRBatch(indptr, cols, vals, predictions, nEstimators, nThreads)
+				}
+			}
+			if bp, ok := e.ensembleBaseInterface.(ensembleRawCSRBatchPredictor); ok {
+				return e.predictCSRBatchFast(bp, indptr, cols, vals, predictions, nEstimators, nThreads)
+			}
+		}
+	}
 
 	if nRows <= BatchSize || nThreads == 0 || nThreads == 1 {
 		// single thread calculations
@@ -209,6 +242,31 @@ func (e *Ensemble) PredictCSR(indptr []int, cols []int, vals []float64, predicti
 	return firstErr
 }
 
+func (e *Ensemble) predictCSRBatchFast(
+	bp ensembleRawCSRBatchPredictor,
+	indptr, cols []int,
+	vals []float64,
+	predictions []float64,
+	nEstimators, nThreads int,
+) error {
+	nRows := len(indptr) - 1
+	rawGroups := e.NRawOutputGroups()
+	if e.Transformation().Type() == transformation.Raw {
+		return bp.predictRawCSRBatch(indptr, cols, vals, predictions, nEstimators, nThreads)
+	}
+	raw := make([]float64, nRows*rawGroups)
+	if err := bp.predictRawCSRBatch(indptr, cols, vals, raw, nEstimators, nThreads); err != nil {
+		return err
+	}
+	outGroups := e.NOutputGroups()
+	for i := 0; i < nRows; i++ {
+		if err := e.transform.Transform(raw[i*rawGroups:(i+1)*rawGroups], predictions, i*outGroups); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Ensemble) predictCSRInner(
 	indptr []int,
 	cols []int,
@@ -237,6 +295,30 @@ func (e *Ensemble) predictCSRInner(
 	return nil
 }
 
+func (e *Ensemble) predictDenseBatchFast(
+	bp ensembleRawDenseBatchPredictor,
+	vals []float64,
+	nRows, ncols int,
+	predictions []float64,
+	nEstimators, nThreads int,
+) error {
+	rawGroups := e.NRawOutputGroups()
+	if e.Transformation().Type() == transformation.Raw {
+		return bp.predictRawDenseBatch(vals, nRows, ncols, predictions, nEstimators, nThreads)
+	}
+	raw := make([]float64, nRows*rawGroups)
+	if err := bp.predictRawDenseBatch(vals, nRows, ncols, raw, nEstimators, nThreads); err != nil {
+		return err
+	}
+	outGroups := e.NOutputGroups()
+	for i := 0; i < nRows; i++ {
+		if err := e.transform.Transform(raw[i*rawGroups:(i+1)*rawGroups], predictions, i*outGroups); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // PredictDense calculates predictions from ensemble. `vals`, `rows`, `cols`
 // represent data structures from Rom Major Matrix format (see DenseMat). Only
 // `nEstimators` first estimators (trees in most cases) will be used. `nThreads`
@@ -261,6 +343,22 @@ func (e *Ensemble) PredictDense(
 	err := e.checkNEstimators(nEstimators)
 	if err != nil {
 		return err
+	}
+	if nRows > 0 && e.Transformation().Type() != transformation.LeafIndex {
+		if e.Transformation().Type() == transformation.Raw {
+			if bp, ok := e.ensembleBaseInterface.(ensembleRawDenseBatchPredictor); ok {
+				return bp.predictRawDenseBatch(vals, nRows, ncols, predictions, nEstimators, nThreads)
+			}
+		} else {
+			if _, ok := e.transform.(*xgObjectiveTransform); ok {
+				if bp, ok := e.ensembleBaseInterface.(ensembleTransformedDenseBatchPredictor); ok {
+					return bp.predictDenseBatch(vals, nRows, ncols, predictions, nEstimators, nThreads)
+				}
+			}
+			if bp, ok := e.ensembleBaseInterface.(ensembleRawDenseBatchPredictor); ok {
+				return e.predictDenseBatchFast(bp, vals, nRows, ncols, predictions, nEstimators, nThreads)
+			}
+		}
 	}
 
 	if nRows <= BatchSize || nThreads == 0 || nThreads == 1 {
