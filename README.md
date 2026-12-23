@@ -100,10 +100,21 @@ The repository contains two APIs:
     `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`,
     `custom`, plus LightGBM objective aliases (`mse`, `l1`, `softmax`, `ova`,
     `xentropy`, `xentlambda`, ...)
-- scikit-learn ([repo](https://github.com/scikit-learn/scikit-learn)) tree models
-  (experimental):
-  - pickle protocol `0`
-  - `sklearn.ensemble.GradientBoostingClassifier`
+- scikit-learn ([repo](https://github.com/scikit-learn/scikit-learn)) tree models,
+  including 1.10 models:
+  - pickle protocols `0`, `4` and `5`; NumPy 1.x / 2.x structured dtypes
+  - `GradientBoostingClassifier` / `GradientBoostingRegressor` with modern
+    `DummyClassifier` / `DummyRegressor` / `"zero"` init estimators, log-loss
+    and exponential links, multi-class softmax, regression losses, early-stopping
+    model shapes and `float32` input semantics
+  - `DecisionTree*`, `ExtraTree*`, `RandomForest*` and `ExtraTrees*`
+    classification/regression, including scikit-learn 1.10 categorical splits
+    (bitset and hash), missing values and ordinal category encoding
+  - `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor` with
+    categorical features, missing-value routing, baseline predictions and
+    identity/logit/softmax/log links
+  - optional target transforms via `loadTransformation` (logistic, softmax,
+    half-logit and exponential) and raw margin output
 
 ## Usage
 
@@ -292,3 +303,7 @@ Single thread:
   tree weights, matching sequoia-boost's accounting.
 - CSR input requires `indptr` to start at 0, be monotonic, and satisfy
   `indptr[rows] == len(values)`; duplicate columns use the first occurrence.
+- scikit-learn models require numeric categorical values (strings/objects are
+  rejected); custom `init_` predictors, custom losses, pipelines and arbitrary
+  Python preprocessors are unsupported and return explicit errors. Categorical
+  inference uses the pickled `OrdinalEncoder` categories.

@@ -64,9 +64,12 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 支持 linear tree（`is_linear=1`：`leaf_const`、`leaf_features`、`leaf_coeff`，含单叶子线性树；线性叶子引用的特征缺失时回退 `leaf_value`，与 LightGBM 一致）
   - 支持多分类预测与类别特征优化（one-hot 与 bitset）
   - 支持目标函数/转换：`regression`（含 `sqrt`）、`regression_l1`、`huber`、`fair`、`mape`、`quantile`、`poisson`、`gamma`、`tweedie`、`binary`（`sigmoid:<slope>`）、`multiclass`、`multiclassova`、`cross_entropy`、`cross_entropy_lambda`、`lambdarank`、`rank_xendcg`、`custom`，以及 LightGBM 目标别名（`mse`、`l1`、`softmax`、`ova`、`xentropy`、`xentlambda` 等）
-- scikit-learn（[仓库](https://github.com/scikit-learn/scikit-learn)）树模型（实验性）：
-  - 支持 pickle 协议 `0`
-  - 支持 `sklearn.ensemble.GradientBoostingClassifier`
+- scikit-learn（[仓库](https://github.com/scikit-learn/scikit-learn)）树模型（含 1.10）：
+  - 支持 pickle 协议 `0`、`4`、`5`，兼容 NumPy 1.x/2.x 结构化 dtype
+  - 支持 `GradientBoostingClassifier` / `GradientBoostingRegressor`：现代 `DummyClassifier` / `DummyRegressor` / `"zero"` 初始化、log-loss 与 exponential link、多分类 softmax、回归损失、early stopping 实际模型形状以及 `float32` 输入语义
+  - 支持 `DecisionTree*`、`ExtraTree*`、`RandomForest*`、`ExtraTrees*` 分类/回归，包括 scikit-learn 1.10 类别分裂（bitset 与 hash）、缺失值和 ordinal 类别编码
+  - 支持 `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor`：类别特征、缺失值路由、baseline、identity/logit/softmax/log link
+  - 通过 `loadTransformation` 可选应用目标转换（logistic、softmax、half-logit、exponential），或输出 raw margin
 
 ## 使用方式
 
@@ -228,3 +231,4 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - 含类别分裂、非 `<` 的 ONNX 比较算子或不支持阈值的树会从紧凑锁步内核回退到标量遍历，结果保持一致。
 - `FeatureImportance` 汇总所有已加载树的节点统计，不乘 DART 树权重，与 sequoia-boost 统计方式一致。
 - CSR 输入要求 `indptr` 从 0 开始、单调不减，且 `indptr[rows] == len(values)`；重复列以首次出现为准。
+- scikit-learn 模型要求类别特征为数值（字符串/对象类别会被拒绝）；自定义 `init_` 预测器、自定义 loss、Pipeline 以及任意 Python 预处理器不支持，会返回明确错误。类别推理使用 pickle 中的 `OrdinalEncoder` 类别表。

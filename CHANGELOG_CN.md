@@ -7,6 +7,17 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)，版本号遵循
 [Semantic Versioning](https://semver.org/)。
 
+## v20261224
+
+### 新增
+
+- 完整支持 scikit-learn 1.10.0 推理：
+  - 支持 pickle 协议 0、4、5，兼容 NumPy 2.x 模块路径与结构化 dtype 解析（包括旧 56 字节和新 96 字节树节点布局）。
+  - 支持现代 `GradientBoostingClassifier` / `GradientBoostingRegressor`：`DummyClassifier` / `DummyRegressor` / `"zero"` 初始化、loss/link 转换、early stopping 实际模型形状、缺失值与 `float32` 输入语义。
+  - 支持 `DecisionTree*`、`ExtraTree*`、`RandomForest*`、`ExtraTrees*`，包括 scikit-learn 1.10 类别 bitset/hash 分裂与 OrdinalEncoder 类别预处理。
+  - 支持 `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor`：类别特征、缺失值路由、baseline 预测与 link 转换。
+  - 新增 `SKLoadOptions` / `SKEnsembleFrom*WithOptions`，以及基于 scikit-learn 1.10.0 和 NumPy 2.5.5 生成的 protocol 0/4/5 兼容性测试数据。
+
 ## v20261223
 
 ### 变更

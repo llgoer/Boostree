@@ -7,6 +7,26 @@ All notable changes to Boostree are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## v20261224
+
+### Added
+
+- Full scikit-learn 1.10.0 inference support:
+  - Pickle protocols 0, 4 and 5, NumPy 2.x module paths and structured dtype
+    parsing (including legacy 56-byte and new 96-byte tree node layouts).
+  - Modern `GradientBoostingClassifier` / `GradientBoostingRegressor` with
+    `DummyClassifier` / `DummyRegressor` / `"zero"` init estimators, loss/link
+    conversions, early-stopping model shapes, missing values and `float32`
+    input semantics.
+  - `DecisionTree*`, `ExtraTree*`, `RandomForest*` and `ExtraTrees*` with
+    scikit-learn 1.10 categorical bitset/hash splits and ordinal category
+    preprocessing.
+  - `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor` with
+    categorical features, missing-value routing, baseline predictions and
+    link transforms.
+  - `SKLoadOptions` / `SKEnsembleFrom*WithOptions` and protocol-0/4/5 golden
+    fixtures generated with scikit-learn 1.10.0 and NumPy 2.5.5.
+
 ## v20261223
 
 ### Changed
