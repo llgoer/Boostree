@@ -276,7 +276,12 @@ Single thread:
 
 ## Limitations
 
-- LightGBM transformations are limited to sigmoid, softmax and exponential.
+- LightGBM transformations cover every LightGBM 4.7.0 objective output transform:
+  - regression objectives: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie` (including the `sqrt` flag and exponential link);
+  - classification objectives: `binary` (`sigmoid` parameter), `multiclass`/`softmax`, `multiclassova`/`ova` (`num_class`, `sigmoid`);
+  - cross entropy: `cross_entropy`/`xentropy`, `cross_entropy_lambda`/`xentlambda`;
+  - ranking and custom: `lambdarank`, `rank_xendcg`, and `custom` output raw scores;
+  - `average_output` (random forest) and `loadTransformation=false` always output raw scores. See `docs/LightGBM-4.7.0-transform-support-design.md` for the full list.
 - `PredictContribs`/`PredictInteractions` use XGBoost 3.5's
   `QuadratureTreeSHAP` (8-point Gauss-Legendre rule, exact up to 16 distinct
   features per path) and support scalar, multi-class, DART and vector-leaf

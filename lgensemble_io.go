@@ -19,6 +19,7 @@ type lgEnsembleJSON struct {
 	NumTreesPerIteration int               `json:"num_tree_per_iteration"`
 	MaxFeatureIdx        int               `json:"max_feature_idx"`
 	Objective            string            `json:"objective"`
+	RegSqrt              bool              `json:"reg_sqrt"`
 	AverageOutput        bool              `json:"average_output"`
 	Trees                []json.RawMessage `json:"tree_info"`
 }
@@ -432,7 +433,7 @@ func LGEnsembleFromReader(reader *bufio.Reader, loadTransformation bool) (*Ensem
 		return nil, fmt.Errorf("wrong number of trees (%d) for number of class (%d)", nTrees, e.nRawOutputGroups)
 	}
 
-	objectiveStr := params["objective"]
+	objectiveStr := resolveLGObjectiveString(params["objective"], parseBoolParam(params["reg_sqrt"]))
 	transform, err := buildLGTransform(objectiveStr, e.nRawOutputGroups, e.averageOutput, loadTransformation)
 	if err != nil {
 		return nil, err
@@ -749,7 +750,8 @@ func LGEnsembleFromJSON(reader io.Reader, loadTransformation bool) (*Ensemble, e
 		e.name = "lightgbm.rf"
 		e.averageOutput = true
 	}
-	transform, err := buildLGTransform(data.Objective, e.nRawOutputGroups, e.averageOutput, loadTransformation)
+	objectiveStr := resolveLGObjectiveString(data.Objective, data.RegSqrt)
+	transform, err := buildLGTransform(objectiveStr, e.nRawOutputGroups, e.averageOutput, loadTransformation)
 	if err != nil {
 		return nil, err
 	}

@@ -221,7 +221,12 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 
 ## 限制说明
 
-- LightGBM 转换函数仅支持 sigmoid、softmax 和 exponential。
+- LightGBM 转换函数覆盖 LightGBM 4.7.0 全部 objective 的输出语义：
+  - 回归类：`regression`、`regression_l1`、`huber`、`fair`、`poisson`、`quantile`、`mape`、`gamma`、`tweedie`（支持 `sqrt` 标志与指数 link）；
+  - 分类类：`binary`（`sigmoid` 参数）、`multiclass`/`softmax`、`multiclassova`/`ova`（`num_class`、`sigmoid`）；
+  - 交叉熵：`cross_entropy`/`xentropy`、`cross_entropy_lambda`/`xentlambda`；
+  - 排序与自定义：`lambdarank`、`rank_xendcg`、`custom` 输出 raw score；
+  - `average_output`（随机森林）与 `loadTransformation=false` 时始终输出 raw score。完整清单见 `docs/LightGBM-4.7.0-transform-support-design.md`。
 - `PredictContribs`/`PredictInteractions` 采用 XGBoost 3.5 的 `QuadratureTreeSHAP`（8 点 Gauss-Legendre 积分，路径上不超过 16 个不同特征时精确），支持标量树、多分类、DART 与 vector-leaf（多目标）树。`ApproxContribs` 仍只支持标量树，与 XGBoost 3.5 对多目标树拒绝近似贡献的行为一致。
 - `PredictContribs`/`PredictInteractions` 与 gain/cover 重要性需要 `LoadOptions{KeepStats: true}`；默认预测加载保持低内存，仅在需要时解码 `sum_hessian`/`loss_changes`（以及非 vector 树的 `base_weights`）。
 - 旧版 XGBoost 的多输入多输出及多线程预测具有与原实现相同的限制。
