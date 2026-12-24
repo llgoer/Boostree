@@ -76,11 +76,12 @@ The repository contains two APIs:
     (multi-alpha sorting / cumulative SoftPlus transforms and vector
     `ProbToMargin`), and identity-link regression/ranking objectives
 - ONNX legacy import (`xgb` package and root auto-detection):
-  - `OnnxMLTools` / XGBoost `TreeEnsembleClassifier` models
-  - binary logistic and multiclass softmax
+  - `OnnxMLTools` / XGBoost `TreeEnsembleClassifier` and `TreeEnsembleRegressor` models
+  - binary logistic, multiclass softmax, regression and multi-output models (multi-target / vector-leaf; `aggregate_function` supports `SUM` and `AVERAGE`)
   - `LEAF`, `BRANCH_LT`, `BRANCH_LEQ`, `BRANCH_GT`, `BRANCH_GTE`,
     `BRANCH_EQ` and `BRANCH_NEQ` nodes, missing-value branch tracking;
     unknown node modes are rejected before tree construction
+  - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view); unsupported nodes report the concrete `op_type` and node name
   - pure Go protobuf parsing, no ONNX Runtime dependency
 - Legacy XGBoost binary:
   - `gbtree`, `gblinear`, `dart`
@@ -146,9 +147,7 @@ func main() {
 }
 ```
 
-For XGBoost models, `boostree.XGEnsembleFromFile` accepts both legacy binary
-models and modern JSON/UBJSON models. The loader detects the format from the file
-contents.
+For XGBoost models, `boostree.XGEnsembleFromFile` accepts legacy binary models as well as modern JSON/UBJSON/ONNX models and auto-detects the format from file contents.
 
 ### Modern XGBoost API
 
@@ -162,7 +161,7 @@ import (
 )
 
 func main() {
-	model, err := xgb.Load("model.json") // .json or .ubj
+	model, err := xgb.Load("model.json") // supports .json, .ubj and .onnx
 	if err != nil {
 		panic(err)
 	}
@@ -176,12 +175,52 @@ func main() {
 }
 ```
 
+For online `rows=1` inference use the zero-allocation `PredictOne` entry point:
+
+```go
+out := make([]float32, model.TransformedOutputGroups())
+if err := model.PredictOne(input, out, xgb.PredictOptions{}); err != nil {
+	panic(err)
+}
+```
+
+Output shape per row:
+
+| Model / objective | `Predict` (transformed) | `PredictRaw` (raw margin) |
+|---|---:|---:|
+| `binary:logistic` / `reg:logistic` | 1 positive-class probability | 1 margin |
+| `multi:softprob` | `num_class` probabilities | `num_class` margins |
+| `multi:softmax` | 1 class id | `num_class` margins |
+| vector-leaf / multi-target regression (`reg:normal`, ONNX `TreeEnsembleRegressor`) | `num_targets` values | `num_targets` values |
+| other identity regression / ranking / ONNX `NONE` | 1 or `num_targets` values | same |
+
+Helpers: `model.ValidateFeatureCount(cols)` fails fast after loading; `model.OutputGroups()` is the raw output width and `model.TransformedOutputGroups()` is the `Predict` output width.
+
+If online features use `0` / `-1` as a missing sentinel, convert them to `NaN` explicitly before prediction (the runtime treats only `NaN` as missing; absent CSR columns are missing):
+
+```go
+input := make([]float32, rows*model.NumFeatures())
+for r := 0; r < rows; r++ {
+	for c := 0; c < model.NumFeatures(); c++ {
+		v := rawFeature(r, c)
+		if v == 0 || v == -1 { // use the sentinel required by your feature contract
+			v = float32(math.NaN())
+		}
+		input[r*model.NumFeatures()+c] = v
+	}
+}
+```
+
+`xgb.Load` / `xgb.LoadReader` currently read the complete model bytes before parsing; for hot reload of large models prefer reusing bytes with `LoadBytesWithOptions` or avoid concurrent duplicate reads. `LoadOptions.IgnoreBestIteration` makes native models with `best_iteration` default to all iterations for ONNX shadow comparisons; alternatively pass `PredictOptions{AllIterations: true}` per call.
+
 `xgb.Model.Predict` applies the model objective transform by default
 (`binary:logistic` returns one positive-class probability per row). When the
 model has a `best_iteration` attribute, the default iteration range is
 `best_iteration+1`, matching the XGBoost sklearn wrapper. Use
 `PredictOptions{AllIterations: true}` or `IterationEnd` to override it, and
 `PredictOptions{OutputMargin: true}` to obtain raw margins.
+
+For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsembleRegressor` returns `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
 
 ### Parallel, sparse and base-margin prediction
 
@@ -237,17 +276,24 @@ directly and do not need statistics.
 
 Documentation is hosted on godoc ([link](https://godoc.org/github.com/llgoer/boostree)).
 Additional usage examples live in [ensemble_test.go](ensemble_test.go) and
-`xgb/model_test.go`.
+[model_test.go](xgb/model_test.go).
+
+Command-line tools:
+- `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, output groups and support status.
+- `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`: compare predictions against ONNX Runtime / Python reference output.
 
 ## Compatibility
 
 Legacy compatibility results are recorded in [compatibility.md](compatibility.md).
-See [NOTES.md](NOTES.md) for API changes and backward-compatibility notes.
+See [docs/compatibility-matrix.md](docs/compatibility-matrix.md) for the consolidated support matrix, ONNX support list and cross-format semantic differences.
+API changes and backward-compatibility notes live in [NOTES.md](NOTES.md).
 
 Modern XGBoost semantics are aligned with the XGBoost 3.x source in
 `docs/xgboost` (prob-to-margin conversion, strict `<` numerical splits, missing
 value routing, categorical decisions, `iteration_indptr` handling and objective
 transforms).
+
+**Cross-format caveat:** loading the same trained model from native JSON/UBJSON vs ONNX can differ in the default iteration range (native models may default to `best_iteration+1`, while ONNX usually has no such attribute and uses all iterations). `base_score` storage conventions in XGBoost 1.x vs 2.x/3.x and DART / `num_parallel_tree` representation in ONNX can also differ. For shadow comparisons, set `PredictOptions{AllIterations: true}` / `IterationEnd` explicitly, or load native models with `LoadOptions.IgnoreBestIteration: true`.
 
 ## Benchmark
 
@@ -294,11 +340,8 @@ Single thread:
   same caveats as the original implementation.
 - Non-NaN missing-value sentinels must be converted to `NaN` by the caller
   before prediction.
-- ONNX import currently supports a single `TreeEnsembleClassifier` node with
-  `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` /
-  `BRANCH_EQ` / `BRANCH_NEQ` nodes and `LOGISTIC` / `SOFTMAX` / `NONE` post
-  transforms. Tensor-backed attribute variants (`*_as_tensor`) and unknown node
-  modes are rejected; use native XGBoost JSON/UBJSON for new models.
+- ONNX import supports a single `TreeEnsembleClassifier` or `TreeEnsembleRegressor` node with `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` / `BRANCH_EQ` / `BRANCH_NEQ` nodes and `LOGISTIC` / `SOFTMAX` / `NONE` post transforms; `TreeEnsembleRegressor` supports `aggregate_function` `SUM` / `AVERAGE` (`MIN` / `MAX` are rejected). `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted; multi-input `Concat`, unknown wrapper nodes, tensor-backed attribute variants (`*_as_tensor`) and unknown node modes are rejected with the concrete `op_type` / node name / attribute name.
+- Cross-format default behavior: native XGBoost JSON/UBJSON with `best_iteration` defaults to `best_iteration+1`; ONNX usually has no such attribute and uses all iterations. Fix behavior with `LoadOptions.IgnoreBestIteration` or `PredictOptions.AllIterations` / `IterationEnd`. See `docs/compatibility-matrix.md` for `base_score` (XGBoost 1.x vs 2.x/3.x) and DART / `num_parallel_tree` differences.
 - ONNX models do not contain training statistics, so TreeSHAP and gain/cover
   importance return an error for them (weight importance still works).
 - Trees with categorical splits, non-`<` ONNX comparison operators or

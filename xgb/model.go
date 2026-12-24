@@ -64,6 +64,14 @@ type LoadOptions struct {
 	// loss_changes) needed by TreeSHAP and gain/cover feature importance.
 	// The default false keeps the low-memory prediction-only model.
 	KeepStats bool
+
+	// IgnoreBestIteration makes default prediction use all boosting iterations
+	// even when a native XGBoost model carries the best_iteration attribute.
+	// Explicit PredictOptions.IterationEnd still takes precedence. This is
+	// useful when shadow-comparing a native model (whose default is
+	// best_iteration+1) against an equivalent ONNX export (which has no
+	// best_iteration metadata and therefore uses all iterations).
+	IgnoreBestIteration bool
 }
 
 // Model is an immutable, concurrency-safe XGBoost model.
@@ -101,7 +109,8 @@ type Model struct {
 	featureTypes []string
 	Attributes   map[string]string
 
-	bestIteration int // -1 when absent
+	bestIteration int  // -1 when absent
+	ignoreBest    bool // LoadOptions.IgnoreBestIteration
 
 	// Lazy compact prediction layout (see compact.go).
 	compactOnce sync.Once
@@ -117,16 +126,34 @@ func (m *Model) NumClasses() int { return m.numClasses }
 // NumTargets returns num_target from learner_model_param (at least 1).
 func (m *Model) NumTargets() int { return m.numTargets }
 
-// OutputGroups returns the number of raw output values per row.
+// OutputGroups returns the number of raw output values per row (before the
+// objective transform). Examples: binary logistic=1, multi-class softprob=
+// num_class, vector-leaf multi-target=num_targets.
 func (m *Model) OutputGroups() int { return m.outputGroups }
 
 // TransformedOutputGroups returns the number of values per row returned by
-// Predict after applying the objective transform.
+// Predict after applying the objective transform. It differs from
+// OutputGroups for multi:softmax, where Predict returns one class id per row
+// (1 value) while raw output has num_class values. For binary logistic /
+// reg:logistic it is 1; for multi:softprob it is num_class; for vector-leaf
+// multi-target regression it is num_targets. Use OutputGroups when calling
+// PredictRaw or PredictRawCSR, and TransformedOutputGroups when calling
+// Predict / PredictCSR with OutputMargin=false.
 func (m *Model) TransformedOutputGroups() int {
 	if m.Objective.kind == objectiveSoftmaxClass {
 		return 1
 	}
 	return m.outputGroups
+}
+
+// ValidateFeatureCount checks that a caller-configured feature count matches
+// the model. It can be called once after loading to fail fast instead of
+// waiting for the first prediction call.
+func (m *Model) ValidateFeatureCount(cols int) error {
+	if cols != m.numFeatures {
+		return fmt.Errorf("feature count mismatch: model has %d features, got %d", m.numFeatures, cols)
+	}
+	return nil
 }
 
 // ObjectiveName returns the objective name stored in the model.
@@ -164,6 +191,9 @@ func (m *Model) DefaultIterationEnd() int {
 	n := m.NumIterations()
 	if n <= 0 {
 		return 0
+	}
+	if m.ignoreBest {
+		return n
 	}
 	if m.bestIteration >= 0 {
 		end := m.bestIteration + 1
@@ -229,13 +259,14 @@ func (m *Model) NLeaves() []int {
 	return out
 }
 
-// Load reads an XGBoost JSON or UBJSON model from path. The format is detected
-// from the file contents.
+// Load reads an XGBoost JSON/UBJSON or ONNX model from path. The format is
+// detected from the file contents (JSON, UBJSON, or ONNX TreeEnsembleClassifier /
+// TreeEnsembleRegressor).
 func Load(path string) (*Model, error) {
 	return LoadWithOptions(path, LoadOptions{})
 }
 
-// LoadWithOptions reads an XGBoost JSON or UBJSON model from path with the
+// LoadWithOptions reads an XGBoost JSON/UBJSON or ONNX model from path with the
 // given loading options.
 func LoadWithOptions(path string, opts LoadOptions) (*Model, error) {
 	data, err := os.ReadFile(path)
@@ -249,14 +280,15 @@ func LoadWithOptions(path string, opts LoadOptions) (*Model, error) {
 	return m, nil
 }
 
-// LoadBytes reads an XGBoost JSON/UBJSON or ONNX TreeEnsembleClassifier model
-// from memory.
+// LoadBytes reads an XGBoost JSON/UBJSON or ONNX TreeEnsembleClassifier /
+// TreeEnsembleRegressor model from memory.
 func LoadBytes(data []byte) (*Model, error) {
 	return LoadBytesWithOptions(data, LoadOptions{})
 }
 
 // LoadBytesWithOptions reads an XGBoost JSON/UBJSON or ONNX
-// TreeEnsembleClassifier model from memory with the given loading options.
+// TreeEnsembleClassifier / TreeEnsembleRegressor model from memory with the
+// given loading options.
 func LoadBytesWithOptions(data []byte, opts LoadOptions) (*Model, error) {
 	i := 0
 	for i < len(data) && isSpaceByte(data[i]) {
@@ -267,15 +299,27 @@ func LoadBytesWithOptions(data []byte, opts LoadOptions) (*Model, error) {
 		// model twice.
 		m, err := parseONNXModel(data)
 		if err != nil {
-			return nil, fmt.Errorf("load xgboost ONNX model: %w", err)
+			return nil, fmt.Errorf("load xgboost ONNX model: %w (if this is a legacy XGBoost binary or another format, see compatibility notes)", err)
 		}
+		applyLoadOptions(m, opts)
 		return m, nil
 	}
 	format, err := DetectFormat(data)
 	if err != nil {
 		return nil, err
 	}
-	return decodeModelBytes(data, format, opts)
+	m, err := decodeModelBytes(data, format, opts)
+	if err != nil {
+		return nil, err
+	}
+	applyLoadOptions(m, opts)
+	return m, nil
+}
+
+func applyLoadOptions(m *Model, opts LoadOptions) {
+	if m != nil && opts.IgnoreBestIteration {
+		m.ignoreBest = true
+	}
 }
 
 // LoadReader reads an XGBoost model from r using the given format.
@@ -284,7 +328,9 @@ func LoadReader(r io.Reader, format Format) (*Model, error) {
 }
 
 // LoadReaderWithOptions reads an XGBoost model from r using the given format
-// and loading options.
+// and loading options. It currently buffers all model bytes before parsing
+// (the same peak-memory behavior as Load/LoadWithOptions); when bytes are
+// already available, prefer LoadBytesWithOptions.
 func LoadReaderWithOptions(r io.Reader, format Format, opts LoadOptions) (*Model, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -293,7 +339,12 @@ func LoadReaderWithOptions(r io.Reader, format Format, opts LoadOptions) (*Model
 	if format == FormatAuto {
 		return LoadBytesWithOptions(data, opts)
 	}
-	return decodeModelBytes(data, format, opts)
+	m, err := decodeModelBytes(data, format, opts)
+	if err != nil {
+		return nil, err
+	}
+	applyLoadOptions(m, opts)
+	return m, nil
 }
 
 func decodeModelBytes(data []byte, format Format, opts LoadOptions) (*Model, error) {
@@ -342,10 +393,10 @@ func DetectFormat(data []byte) (Format, error) {
 			if _, err := parseONNXModel(data); err == nil {
 				return FormatONNX, nil
 			} else {
-				return FormatAuto, fmt.Errorf("unsupported xgb model format: failed to parse ONNX model: %w", err)
+				return FormatAuto, fmt.Errorf("unsupported xgb model format: failed to parse ONNX model: %w (if this is a legacy XGBoost binary or another format, see compatibility notes)", err)
 			}
 		}
-		return FormatAuto, fmt.Errorf("unsupported xgb model format: expected JSON, UBJSON or ONNX model, got byte 0x%02x (old binary XGBoost models are not supported)", data[i])
+		return FormatAuto, fmt.Errorf("unsupported xgb model format: expected JSON, UBJSON or ONNX model, got byte 0x%02x (old binary XGBoost models are not supported; see compatibility notes)", data[i])
 	}
 	j := i + 1
 	for j < len(data) && isSpaceByte(data[j]) {

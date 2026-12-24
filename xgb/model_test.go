@@ -433,6 +433,63 @@ func TestBestIterationAndIterationRange(t *testing.T) {
 	if _, err := LoadBytes(bad); err == nil {
 		t.Fatal("expected out-of-range best_iteration to fail")
 	}
+
+	// LoadOptions.IgnoreBestIteration forces default predictions to use all
+	// layers while still exposing the attribute via BestIteration().
+	mIgnore, err := LoadBytesWithOptions(data, LoadOptions{IgnoreBestIteration: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if best, ok := mIgnore.BestIteration(); !ok || best != 0 {
+		t.Fatalf("IgnoreBestIteration BestIteration=(%d,%v)", best, ok)
+	}
+	if mIgnore.DefaultIterationEnd() != 2 {
+		t.Fatalf("IgnoreBestIteration DefaultIterationEnd=%d", mIgnore.DefaultIterationEnd())
+	}
+	outIgnore := make([]float32, 1)
+	if err := mIgnore.PredictOne([]float32{0}, outIgnore, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	approx(t, float64(outIgnore[0]), 3.0, 1e-6, "IgnoreBestIteration all layers")
+}
+
+func TestPredictOneAndValidateFeatureCount(t *testing.T) {
+	m := mustLoad(t, makeTreeModel(t, treeSpec{
+		numFeature: 2,
+		objective:  "binary:logistic",
+		baseScore:  "0.2",
+		trees:      []map[string]any{constantTree(0.5)},
+		treeInfo:   i32s(0),
+		indptr:     i32s(0, 1),
+	}))
+	if err := m.ValidateFeatureCount(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ValidateFeatureCount(3); err == nil {
+		t.Fatal("expected ValidateFeatureCount mismatch")
+	}
+	in := []float32{1, 2}
+	out := make([]float32, 1)
+	if err := m.PredictOne(in, out, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]float32, 1)
+	if err := m.Predict(in, 1, 2, want, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	approx(t, float64(out[0]), float64(want[0]), 1e-7, "PredictOne")
+	raw := make([]float32, 1)
+	if err := m.PredictOne(in, raw, PredictOptions{OutputMargin: true}); err != nil {
+		t.Fatal(err)
+	}
+	wantRaw := make([]float32, 1)
+	if err := m.PredictRaw(in, 1, 2, wantRaw, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	approx(t, float64(raw[0]), float64(wantRaw[0]), 1e-7, "PredictOne raw")
+	if err := m.PredictOne([]float32{1}, out, PredictOptions{}); err == nil {
+		t.Fatal("expected PredictOne feature count mismatch")
+	}
 }
 
 func TestParallelTreesAndDerivedIterationIndptr(t *testing.T) {

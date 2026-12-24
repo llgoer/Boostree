@@ -713,8 +713,15 @@ func (m *Model) accumulateCSR(indptr, cols []int, vals []float32, rows, ncols, t
 }
 
 // Predict applies the objective transform (or returns raw margins when
-// opt.OutputMargin is true). For binary logistic models Predict returns one
-// positive-class probability per row, matching XGBoost's predict_proba[:, 1].
+// opt.OutputMargin is true). Output shape per row is
+// TransformedOutputGroups() values (or OutputGroups() with OutputMargin):
+//   - binary:logistic / reg:logistic: 1 positive-class probability
+//   - multi:softprob: num_class probabilities per row
+//   - multi:softmax: 1 class id per row when transformed (num_class raw values)
+//   - vector-leaf multi-target / reg:normal: num_targets values per row
+//
+// out must have room for rows*TransformedOutputGroups() (or rows*OutputGroups()
+// when OutputMargin is true).
 func (m *Model) Predict(input []float32, rows, cols int, out []float32, opt PredictOptions) error {
 	if err := validateDenseInput(rows, cols, m.numFeatures, len(input)); err != nil {
 		return err
@@ -752,6 +759,16 @@ func (m *Model) Predict(input []float32, rows, cols int, out []float32, opt Pred
 		return err
 	}
 	return m.Objective.transform(raw, rows, out[:need], workers)
+}
+
+// PredictOne predicts a single dense row into caller-provided out. It is the
+// recommended zero-allocation entry point for online rows=1 inference: once
+// the process-wide scratch pools are warm, no internal slices are allocated
+// for the common single-output binary/regression path. len(input) must equal
+// NumFeatures(); out must have room for TransformedOutputGroups() values (or
+// OutputGroups() when opt.OutputMargin is true).
+func (m *Model) PredictOne(input, out []float32, opt PredictOptions) error {
+	return m.Predict(input, 1, m.numFeatures, out, opt)
 }
 
 // PredictCSR applies the objective transform to CSR input (or returns raw

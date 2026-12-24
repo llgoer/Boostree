@@ -1,0 +1,149 @@
+# Boostree 兼容性矩阵与跨格式说明
+
+本文档汇总 Boostree 对 XGBoost、LightGBM、scikit-learn 与 ONNX 的支持范围、已知限制，以及同一模型在不同格式间加载时的语义差异。
+
+## 1. 快速总览
+
+| 生态 | 入口 | 模型/格式 | 主要能力 | 主要限制 |
+|---|---|---|---|---|
+| XGBoost 原生 | `xgb.Load` / `xgb.LoadBytes` / `xgb.LoadReader`，根包 `XGEnsembleFromFile` | JSON、UBJSON（XGBoost 1.6+ / 2.x / 3.x） | gbtree、dart、gblinear；多分类、vector-leaf 多目标、类别分裂、缺失值、迭代范围、TreeSHAP / FeatureImportance | 不支持旧版 XGBoost 二进制（由根包 legacy 路径处理）；自定义 objective 不支持 |
+| ONNX | `xgb.LoadONNX` / `xgb.LoadONNXBytes`，`xgb.Load` / 根包自动识别 | ONNX `ai.onnx.ml` `TreeEnsembleClassifier`、`TreeEnsembleRegressor` | 二分类、多分类、回归、多输出（vector-leaf / 多 target）、类别/数值节点、缺失值路由、常见后处理、无状态包装节点 | 见第 5 节；无训练统计，因此 TreeSHAP / gain / cover 不可用 |
+| LightGBM | 根包 `LGEnsembleFromFile` / `FromReader` | text、JSON；版本 `v2`、`v3`、`v4` | gbdt、rf、dart、linear tree；多分类、类别分裂、完整 objective 输出转换 | 不解析 LightGBM 旧版二进制之外的私有扩展；`custom` objective 输出 raw |
+| scikit-learn | 根包 `SKEnsembleFromFile` / `SKEnsembleFromReader` | pickle protocol `0`、`4`、`5`；NumPy 1.x / 2.x dtype | GBDT、DecisionTree、ExtraTree、RandomForest、ExtraTrees、HistGradientBoosting | 字符串/对象类别、自定义 `init_`、自定义 loss、Pipeline、任意 Python 预处理器不支持 |
+| 旧版 XGBoost 二进制 | 根包 `XGEnsembleFromFile` / `XGEnsembleFromReader` | legacy binary | gbtree、gblinear、dart；多分类、缺失值 | 保持旧实现语义与线程限制；新模型建议使用原生 JSON/UBJSON 或 ONNX |
+
+## 2. XGBoost 原生支持
+
+### 2.1 模型与目标函数
+
+- booster：`gbtree`、`dart`、`gblinear`
+- 目标函数：
+  - `binary:logistic`、`reg:logistic`、`binary:logitraw`
+  - `multi:softprob`、`multi:softmax`
+  - `count:poisson`、`reg:gamma`、`reg:tweedie`
+  - `reg:squaredlog1perror`、`binary:hinge`
+  - `survival:aft`、`survival:cox`
+  - `reg:normal`、`reg:quantileerror`、`reg:expectileerror`
+  - 恒等映射的回归 / 排序目标（如 `reg:squarederror`、`reg:linear`、`reg:absoluteerror`、`reg:pseudohubererror`、`rank:*`）
+- 支持数值分裂（严格 `<`）、缺失值 NaN/default child、类别分裂、vector-leaf（`multi_output_tree` / `size_leaf_vector > 1`）、DART `weight_drop`、`iteration_indptr`、`tree_info`、`num_parallel_tree`。
+
+### 2.2 输出形状
+
+| objective / 模型 | `Predict`（transformed） | `PredictRaw`（raw） |
+|---|---:|---:|
+| `binary:logistic` / `reg:logistic` | 1 个正类概率 | 1 个 margin |
+| `multi:softprob` | `num_class` 个概率 | `num_class` 个 margin |
+| `multi:softmax` | 1 个类别 id | `num_class` 个 margin |
+| vector-leaf 多目标 / `reg:normal` | `num_targets` 个值 | `num_targets` 个值 |
+| 恒等回归 / 排序 | 1 个值 | 同左 |
+
+可用 `OutputGroups()` 获取 raw 宽度，`TransformedOutputGroups()` 获取 `Predict` 宽度。
+
+### 2.3 限制
+
+- `xgb.Load` / `xgb.LoadReader` 当前先读取完整模型字节再解析；大模型频繁热更新时注意瞬时内存峰值，建议复用 `LoadBytesWithOptions` 或避免并发重复读取。
+- 非 `NaN` 的缺失值哨兵必须由调用方在预测前转换为 `NaN`；`NaN` 是唯一缺失值标记。
+- 自定义 objective / 自定义 metric 训练逻辑不在推理范围内。
+- 旧版 XGBoost 二进制模型请使用根包 `XGEnsembleFromFile` 或 `XGEnsembleFromReader`。
+
+## 3. LightGBM 支持
+
+- 格式：text 与 JSON；版本 `v2`、`v3`、`v4`
+- 模型类型：`gbdt`、`rf`、`dart`；支持 linear tree（`is_linear=1`，含单叶子线性树）
+- objective / 输出转换：覆盖 LightGBM 4.7.0 全部 objective：
+  - 回归：`regression`（含 `sqrt`）、`regression_l1`、`huber`、`fair`、`poisson`、`quantile`、`mape`、`gamma`、`tweedie`
+  - 分类：`binary`（`sigmoid`）、`multiclass`/`softmax`、`multiclassova`/`ova`（`num_class`、`sigmoid`）
+  - 交叉熵：`cross_entropy`/`xentropy`、`cross_entropy_lambda`/`xentlambda`
+  - 排序 / 自定义：`lambdarank`、`rank_xendcg`、`custom` 输出 raw
+  - 大小写与别名归一；非法 `sigmoid` / `num_class` / 未知参数会返回错误
+- `average_output`（随机森林）与 `loadTransformation=false` 时输出 raw score。
+- 支持类别特征（one-hot / bitset）及缺失值路由。
+- 限制：自定义 objective 无法在预测侧执行；不支持额外私有模型扩展。
+
+## 4. scikit-learn 支持
+
+- pickle 协议：`0`、`4`、`5`；NumPy 1.x/2.x 结构化 dtype；旧 56 字节与新 96 字节树节点布局
+- 模型：
+  - `GradientBoostingClassifier` / `GradientBoostingRegressor`
+  - `DecisionTree*` / `ExtraTree*`
+  - `RandomForest*` / `ExtraTrees*`（分类/回归）
+  - `HistGradientBoostingClassifier` / `HistGradientBoostingRegressor`
+- 支持：现代 `DummyClassifier` / `DummyRegressor` / `"zero"` 初始化、log-loss / exponential / identity link、多分类 softmax、early stopping 实际树数量、缺失值、类别特征 bitset/hash、`float32` 输入语义、OrdinalEncoder 类别表。
+- 限制：字符串/对象类别会被拒绝；自定义 `init_` 预测器、自定义 loss、Pipeline、任意 Python 预处理器不支持。
+
+## 5. ONNX 支持
+
+### 5.1 支持的节点与图结构
+
+- `TreeEnsembleClassifier`
+- `TreeEnsembleRegressor`
+  - `n_targets`（单/多输出）
+  - `aggregate_function`：`SUM`、`AVERAGE`（`MIN`、`MAX` 明确拒绝）
+  - `base_values`（单值广播或逐 target）
+  - 多 target 叶子：自动生成 vector-leaf 树或标量 target 树
+- 节点模式：`LEAF`、`BRANCH_LT`、`BRANCH_LEQ`、`BRANCH_GT`、`BRANCH_GTE`、`BRANCH_EQ`、`BRANCH_NEQ`
+- 缺失值：`nodes_missing_value_tracks_true`
+- `post_transform`：`NONE`、`LOGISTIC`、`SOFTMAX`（`PROBIT`、`SOFTMAX_ZERO` 拒绝）
+- 图包装节点：
+  - 支持无状态透传：`Identity`、`Cast`、`ZipMap`、单输入 `Concat`
+  - `ZipMap` 仅作为输出格式包装；Boostree 仍返回概率张量视图，不返回 ONNX map 对象
+  - 多输入 `Concat` 拒绝
+  - 未知图节点拒绝，并报出 `op_type` 与节点名
+- 输入/输出：纯 Go protobuf 解析，不依赖 ONNX Runtime
+
+### 5.2 不支持的 ONNX 项
+
+- 基于 tensor 的属性变体：`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`
+- `aggregate_function`：`MIN`、`MAX`
+- `post_transform`：`PROBIT`、`SOFTMAX_ZERO`
+- 图中有多个 tree ensemble 节点
+- 除上述外的任意包装/计算节点（如 `Add`、多输入 `Concat`）
+- ONNX 模型不包含训练统计：`TreeSHAP` / `PredictInteractions` / gain/cover `FeatureImportance` 返回错误；`Weight` 重要性仍可用
+
+### 5.3 ONNX 输出语义
+
+| 模型 | `Predict` 输出 |
+|---|---|
+| `TreeEnsembleClassifier` 二分类 logistic | 每行 1 个正类概率 `p1`（对应 ONNX `[batch, 2]` 第二列） |
+| `TreeEnsembleClassifier` 多分类 softmax | 每行 `num_class` 个概率 |
+| `TreeEnsembleRegressor` | 每行 `n_targets` 个值，按 `post_transform` 转换 |
+| 含 `ZipMap` 包装 | 仍返回概率张量，不返回 map |
+
+### 5.4 建议的导出方式
+
+1. 优先使用与模型训练版本匹配的 `onnxmltools` / `xgboost` 导出。
+2. 分类器若导出 `ZipMap`，加载时仍可得到概率张量；如只需要张量可直接在导出时关闭 `ZipMap` 以减少包装。
+3. 回归 / 多输出模型请检查 `n_targets`、`base_values` 与 `post_transform`，并使用 `cmd/verify` 与 ONNX Runtime 结果做回归。
+
+## 6. 跨格式语义差异
+
+同一训练模型分别加载原生格式与 ONNX 时，以下差异可能导致“静默不一致”：
+
+| 项目 | 原生 XGBoost JSON/UBJSON | ONNX | Boostree 处理 / 建议 |
+|---|---|---|---|
+| 默认迭代范围 | 若存在 `best_iteration`，默认使用 `best_iteration+1` | 通常无 `best_iteration`，默认使用全部迭代 | 影子对比时显式传 `PredictOptions{AllIterations: true}` 或 `IterationEnd`；或加载原生模型时设置 `LoadOptions.IgnoreBestIteration: true` |
+| `base_score` 口径 | XGBoost 1.x 与 2.x/3.x 存储口径不同，按模型版本/objective 做 margin 转换 | ONNX `base_values` 按 ONNX 语义直接参与输出 | 用同一输入比较 raw margin；`cmd/verify -raw` 可定位差异 |
+| DART | 使用 `weight_drop` 逐树加权 | ONNX 导出不保证保留 DART 权重，可能退化为普通树求和 | 做 DART 模型迁移时单独验证，必要时使用原生 JSON/UBJSON |
+| `num_parallel_tree` / RF | 原生保留迭代与并行树信息 | ONNX 通常展平为树集合，`AVERAGE` / `SUM` 由 `aggregate_function` 表达 | 核对 `aggregate_function` 与预测结果 |
+| 缺失值 / 类别编码 | 原生语义（`<`、缺失路由、类别集合/bitset 等） | 取决于导出器生成的 ONNX 节点模式与属性 | 使用 `cmd/xgb-inspect` 与 `cmd/verify` 检查元数据与预测 |
+| 精度 | XGBoost 原生运行时为 float32 | ONNX 属性 float32；部分导出中间节点可能是 double | Boostree 统一 `xgb` 公共 API 为 float32，根包为 float64 兼容层；比较时使用对应容差 |
+
+## 7. 接入工具
+
+- `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`
+  - 输出支持的格式、booster、objective、特征数、类别数、目标数、树数、迭代数、`best_iteration`、输出组数、attributes、feature names/types，并判断当前版本是否支持该模型。
+- `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`
+  - 读取 dense TSV/CSV 或 libsvm 输入，与 onnxruntime/Python 导出的参考输出比较，输出 `max_abs_diff`、mismatch 数量，并在超差时返回非零退出码。
+  - `-raw` 比较 raw margin；默认比较 transformed 输出。
+  - libsvm 默认 1-based 列号，0-based 文件传 `-libsvm-zero-based`。
+
+## 8. 迁移与发布说明
+
+Boostree 由 `go-xgboost` 更名并重写而来：
+
+- Go module：`github.com/llgoer/boostree`
+- 根包：`boostree`，保留历史 `Ensemble` API
+- 现代 XGBoost：`github.com/llgoer/boostree/xgb`
+- 旧包 `github.com/llgoer/go-xgboost` 到 Boostree 的迁移请以当前 `README.md` / `README_CN.md` 的导入路径与示例为准。
+
+发布节奏与变更记录见 `CHANGELOG.md` / `CHANGELOG_CN.md`；推荐生产项目 pin 具体 commit 或 tag。

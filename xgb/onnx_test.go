@@ -161,6 +161,140 @@ func TestONNXCategoricalXGBoostConversion(t *testing.T) {
 	compareFloatSlices(t, out, want, 1e-6, "onnx categorical xgboost conversion")
 }
 
+func TestONNXRegressorFixture(t *testing.T) {
+	m, err := LoadONNX(filepath.Join("testdata", "onnx_regressor.onnx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.NumFeatures() != 4 || m.NumTrees() != 5 || m.OutputGroups() != 1 || m.NumTargets() != 1 {
+		t.Fatalf("unexpected metadata: %s features=%d trees=%d groups=%d targets=%d",
+			m, m.NumFeatures(), m.NumTrees(), m.OutputGroups(), m.NumTargets())
+	}
+	if m.Attributes["onnx_aggregate_function"] != "SUM" {
+		t.Fatalf("attributes=%v", m.Attributes)
+	}
+	input := []float32{
+		0, 0, 0, 0,
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		1, 1, 1, 1,
+	}
+	got := make([]float32, 4)
+	if err := m.Predict(input, 4, 4, got, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []float32{0.06613529473543167, 0.461443692445755, -0.04730723425745964, 0.3480011522769928}
+	compareFloatSlices(t, got, want, 1e-5, "onnx regressor")
+}
+
+func TestONNXRegressorMultiTarget(t *testing.T) {
+	m, err := LoadONNX(filepath.Join("testdata", "onnx_regressor_multi.onnx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.NumFeatures() != 1 || m.NumTargets() != 2 || m.OutputGroups() != 2 || !m.HasVectorLeaf() {
+		t.Fatalf("unexpected metadata: %s targets=%d groups=%d vector=%v", m, m.NumTargets(), m.OutputGroups(), m.HasVectorLeaf())
+	}
+	input := []float32{0, 1, float32(math.NaN())}
+	got := make([]float32, 3*2)
+	if err := m.Predict(input, 3, 1, got, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []float32{11, 22, 13, 24, 13, 24}
+	compareFloatSlices(t, got, want, 1e-6, "onnx regressor multi")
+}
+
+func TestONNXRegressorMultiTargetScalarTrees(t *testing.T) {
+	m, err := LoadONNX(filepath.Join("testdata", "onnx_regressor_multi_scalar.onnx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.NumFeatures() != 1 || m.NumTargets() != 2 || m.OutputGroups() != 2 || m.HasVectorLeaf() {
+		t.Fatalf("unexpected metadata: %s targets=%d groups=%d vector=%v", m, m.NumTargets(), m.OutputGroups(), m.HasVectorLeaf())
+	}
+	got := make([]float32, 4)
+	if err := m.Predict([]float32{0, 1}, 2, 1, got, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	compareFloatSlices(t, got, []float32{14, 27, 15, 28}, 1e-6, "onnx regressor multi scalar")
+}
+
+func TestONNXRegressorAverage(t *testing.T) {
+	m, err := LoadONNX(filepath.Join("testdata", "onnx_regressor_avg.onnx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Attributes["onnx_aggregate_function"] != "AVERAGE" {
+		t.Fatalf("attributes=%v", m.Attributes)
+	}
+	got := make([]float32, 1)
+	if err := m.Predict([]float32{0}, 1, 1, got, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	compareFloatSlices(t, got, []float32{13}, 1e-6, "onnx regressor average")
+}
+
+func TestONNXWrappedClassifierAndZipMap(t *testing.T) {
+	for _, name := range []string{"onnx_classifier_wrapped.onnx", "onnx_classifier_zipmap.onnx"} {
+		m, err := LoadONNX(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if m.NumFeatures() != 2 || m.OutputGroups() != 1 || m.ObjectiveName() != "binary:logistic" {
+			t.Fatalf("%s unexpected metadata: %s", name, m)
+		}
+		input := []float32{1.0, 9, 1.5, 9, float32(math.NaN()), 9}
+		got := make([]float32, 3)
+		if err := m.Predict(input, 3, 2, got, PredictOptions{}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want := []float32{sigmoid32(0.95), sigmoid32(-0.05), sigmoid32(0.95)}
+		compareFloatSlices(t, got, want, 1e-6, name)
+	}
+}
+
+func TestONNXUnsupportedNodeErrorDetails(t *testing.T) {
+	_, err := LoadONNX(filepath.Join("testdata", "onnx_regressor_bad_node.onnx"))
+	if err == nil {
+		t.Fatal("expected unsupported node error")
+	}
+	for _, want := range []string{"op_type=\"Add\"", "name=\"bad_add\""} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %s", err.Error(), want)
+		}
+	}
+
+	_, err = LoadONNX(filepath.Join("testdata", "onnx_regressor_bad_attr.onnx"))
+	if err == nil {
+		t.Fatal("expected unsupported tensor attribute error")
+	}
+	for _, want := range []string{"TreeEnsembleRegressor", "tree_reg", "nodes_values_as_tensor"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %s", err.Error(), want)
+		}
+	}
+
+	_, err = LoadONNX(filepath.Join("testdata", "onnx_regressor_bad_post.onnx"))
+	if err == nil {
+		t.Fatal("expected unsupported post_transform error")
+	}
+	for _, want := range []string{"tree_reg_post", "PROBIT"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %s", err.Error(), want)
+		}
+	}
+
+	_, err = LoadONNX(filepath.Join("testdata", "onnx_regressor_bad_concat.onnx"))
+	if err == nil {
+		t.Fatal("expected unsupported multi-input Concat error")
+	}
+	for _, want := range []string{"op_type=\"Concat\"", "name=\"bad_concat\"", "2 inputs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %s", err.Error(), want)
+		}
+	}
+}
+
 func TestONNXMalformed(t *testing.T) {
 	if _, err := LoadONNXBytes([]byte{0x08, 0x06}); err == nil {
 		t.Fatal("expected error for ONNX without graph")

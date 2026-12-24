@@ -307,6 +307,29 @@ func TestLGTreeStrictLessAndCategoricalNaN(t *testing.T) {
 	}
 }
 
+func TestXGEnsembleModernONNXRegressor(t *testing.T) {
+	path := filepath.Join("xgb", "testdata", "onnx_regressor_multi.onnx")
+	model, err := XGEnsembleFromFile(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model.Name() != "xgboost.gbtree" || model.NFeatures() != 1 || model.NOutputGroups() != 2 {
+		t.Fatalf("unexpected metadata: name=%s features=%d groups=%d",
+			model.Name(), model.NFeatures(), model.NOutputGroups())
+	}
+	inputs := []float64{0, 1, math.NaN()}
+	out := make([]float64, 3*2)
+	if err := model.PredictDense(inputs, 3, 1, out, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	want := []float64{11, 22, 13, 24, 13, 24}
+	for i := range want {
+		if math.Abs(out[i]-want[i]) > 1e-6 {
+			t.Fatalf("PredictDense[%d]=%v want %v", i, out[i], want[i])
+		}
+	}
+}
+
 func TestXGEnsembleModernONNX(t *testing.T) {
 	path := filepath.Join("xgb", "testdata", "onnx_binary.onnx")
 	model, err := XGEnsembleFromFile(path, true)

@@ -4,8 +4,28 @@
 
 本文件记录 Boostree 的所有重要变更。
 
-格式基于 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)，版本号遵循
+格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循
 [Semantic Versioning](https://semver.org/)。
+
+## Unreleased
+
+### 新增
+- ONNX 支持扩展：
+  - 新增 `TreeEnsembleRegressor`，支持单输出、多输出（多 target / vector-leaf）及 `SUM` / `AVERAGE` 聚合。
+  - 支持 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat` 无状态包装节点；不支持的包装节点报错包含具体 `op_type` 和节点名。
+  - 不支持的节点/属性、`*_as_tensor` 变体、多输入 `Concat` 等错误会带上节点与属性信息。
+- 现代 XGBoost API：
+  - 新增单行零分配入口 `PredictOne`。
+  - 新增 `ValidateFeatureCount` 特征列数早校验 helper。
+  - 新增 `LoadOptions.IgnoreBestIteration`，用于与 ONNX 影子对比时固定默认全迭代行为。
+  - 新增 `rows=1` 单线程/并行 `-benchmem` benchmark。
+- 命令行工具：`cmd/xgb-inspect`（模型检查/支持状态）与 `cmd/verify`（与参考预测对比）。
+- 新增集中式兼容性文档 `docs/compatibility-matrix.md`，包含 ONNX 支持项与跨格式语义差异。
+- 新增 GitHub Actions CI（多 Go 版本、race、fuzz）。
+
+### 文档
+- 更新 README 中现代 XGBoost 输出形状、缺失值哨兵转换示例、`LoadReader` 内存说明。
+- 补充原生 XGBoost 与 ONNX 在默认迭代范围、`base_score`、DART / `num_parallel_tree` 上的差异说明。
 
 ## v20261224
 

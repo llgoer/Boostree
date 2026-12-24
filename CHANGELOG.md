@@ -7,6 +7,28 @@ All notable changes to Boostree are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- ONNX support extensions:
+  - `TreeEnsembleRegressor` with single/multi-output (multi-target / vector-leaf) models and `SUM` / `AVERAGE` aggregation.
+  - Stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat`; unsupported wrapper errors include the concrete `op_type` and node name.
+  - Detailed errors for unsupported nodes/attributes, `*_as_tensor` variants and multi-input `Concat`.
+- Modern XGBoost API:
+  - Zero-allocation single-row `PredictOne`.
+  - `ValidateFeatureCount` helper for early feature-count checks.
+  - `LoadOptions.IgnoreBestIteration` to force all iterations by default when comparing native models against ONNX exports.
+  - `rows=1` single-threaded and parallel `-benchmem` benchmarks.
+- Command-line tools: `cmd/xgb-inspect` and `cmd/verify`.
+- Consolidated compatibility documentation in `docs/compatibility-matrix.md` with ONNX support and cross-format differences.
+- GitHub Actions CI (multiple Go versions, race, fuzz).
+
+### Documentation
+
+- Modern XGBoost output shapes, missing-sentinel conversion example and `LoadReader` memory notes in README.
+- Native XGBoost vs ONNX differences for default iteration range, `base_score` and DART / `num_parallel_tree`.
+
 ## v20261224
 
 ### Added

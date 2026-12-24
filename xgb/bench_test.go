@@ -123,6 +123,40 @@ func BenchmarkXGBPredictSingleRow(b *testing.B) {
 	}
 }
 
+func BenchmarkXGBPredictOne(b *testing.B) {
+	f := getXGBBenchFixture(b)
+	cols := f.model.NumFeatures()
+	input := f.input1000[:cols]
+	out := make([]float32, 1)
+	// Warm the scratch pool so reported allocations reflect steady state.
+	if err := f.model.PredictOne(input, out, PredictOptions{}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := f.model.PredictOne(input, out, PredictOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkXGBPredictOneParallel(b *testing.B) {
+	f := getXGBBenchFixture(b)
+	cols := f.model.NumFeatures()
+	input := f.input1000[:cols]
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		out := make([]float32, 1)
+		for pb.Next() {
+			if err := f.model.PredictOne(input, out, PredictOptions{}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 func BenchmarkXGBPredictBatch(b *testing.B) {
 	f := getXGBBenchFixture(b)
 	cols := f.model.NumFeatures()
