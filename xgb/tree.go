@@ -15,7 +15,8 @@ type Tree struct {
 	Value       []float32
 	DefaultLeft []bool
 	// SplitType is nil when the whole tree is numerical; otherwise 0=numerical,
-	// 1=categorical.
+	// 1=categorical (integer category set), 2=exact floating-point membership
+	// (ONNX TreeEnsemble BRANCH_MEMBER).
 	SplitType []uint8
 	// SplitOp is nil when every internal node uses XGBoost's standard numeric
 	// '<' comparison. ONNX TreeEnsemble imports may set it to other comparison
@@ -27,6 +28,13 @@ type Tree struct {
 	Categories []int32
 	CatStart   []int32
 	CatEnd     []int32
+
+	// Exact float membership sets for SplitType == 2 nodes, stored as flat
+	// sorted slices with per-node offsets. ONNX BRANCH_MEMBER uses exact float
+	// equality, including fractional and negative values.
+	MemberValues []float32
+	MemberStart  []int32
+	MemberEnd    []int32
 
 	// Optional per-node training statistics retained when the model is loaded
 	// with LoadOptions.KeepStats. Nil on the default prediction-only path.
@@ -152,10 +160,20 @@ func invalidCategory(v float32) bool {
 // NaN) goes to the left child, using the same semantics as predictValue.
 func (t *Tree) routeLeft(node int32, v float32) bool {
 	if v != v { // NaN missing value
+		// ONNX BRANCH_NEQ evaluates NaN != threshold as true and takes the
+		// true branch regardless of nodes_missing_value_tracks_true.
+		if len(t.SplitOp) > 0 && t.SplitOp[node] == splitOpNE {
+			return true
+		}
 		return t.DefaultLeft[node]
 	}
-	if len(t.SplitType) > 0 && t.SplitType[node] == 1 {
-		return invalidCategory(v) || !t.hasCategory(node, v)
+	if len(t.SplitType) > 0 {
+		switch t.SplitType[node] {
+		case 1:
+			return invalidCategory(v) || !t.hasCategory(node, v)
+		case 2:
+			return !t.hasMember(node, v)
+		}
 	}
 	if len(t.SplitOp) == 0 {
 		return v < t.Value[node]
@@ -187,6 +205,16 @@ func (t *Tree) hasCategory(node int32, v float32) bool {
 	vals := t.Categories[start:end]
 	idx := sort.Search(len(vals), func(i int) bool { return vals[i] >= cat })
 	return idx < len(vals) && vals[idx] == cat
+}
+
+func (t *Tree) hasMember(node int32, v float32) bool {
+	start, end := t.MemberStart[node], t.MemberEnd[node]
+	if end <= start {
+		return false
+	}
+	vals := t.MemberValues[start:end]
+	idx := sort.Search(len(vals), func(i int) bool { return vals[i] >= v })
+	return idx < len(vals) && vals[idx] == v
 }
 
 // IsNaN is a small helper used by internal checks/tests.

@@ -11,9 +11,12 @@
 
 ### 新增
 - ONNX 支持扩展：
+  - 新增 `TreeEnsemble`（ai.onnx.ml opset 5），支持数值比较模式、基于精确浮点 `membership_values` 的 `BRANCH_MEMBER`、缺失值路由、`SUM` / `AVERAGE` 聚合、多目标输出与后处理。
   - 新增 `TreeEnsembleRegressor`，支持单输出、多输出（多 target / vector-leaf）及 `SUM` / `AVERAGE` 聚合。
+  - 分类器与回归器支持 `*_as_tensor` 属性变体（`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`）。
   - 支持 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat` 无状态包装节点；不支持的包装节点报错包含具体 `op_type` 和节点名。
-  - 不支持的节点/属性、`*_as_tensor` 变体、多输入 `Concat` 等错误会带上节点与属性信息。
+  - `BRANCH_NEQ` 的 NaN 路由与 ONNX Runtime 一致；不支持的节点/属性与多输入 `Concat` 等错误会带上节点与属性信息。
+- 加固 scikit-learn 预处理：不支持的 `ColumnTransformer` transformer（如 `StandardScaler`、`np.log1p`）现在会明确报错，不再当作透传；修复 `ColumnTransformer.transformers_` 依赖的 pickle 协议 4 list memo 更新。
 - 现代 XGBoost API：
   - 新增单行零分配入口 `PredictOne`。
   - 新增 `ValidateFeatureCount` 特征列数早校验 helper。
@@ -25,6 +28,7 @@
 
 ### 文档
 - 更新 README 中现代 XGBoost 输出形状、缺失值哨兵转换示例、`LoadReader` 内存说明。
+- 更新 README 与兼容性矩阵中的 ONNX `TreeEnsemble`、`*_as_tensor` 属性支持及 `post_transform` / 成员集合语义。
 - 补充原生 XGBoost 与 ONNX 在默认迭代范围、`base_score`、DART / `num_parallel_tree` 上的差异说明。
 
 ## v20261224

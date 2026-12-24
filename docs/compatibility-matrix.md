@@ -7,7 +7,7 @@
 | 生态 | 入口 | 模型/格式 | 主要能力 | 主要限制 |
 |---|---|---|---|---|
 | XGBoost 原生 | `xgb.Load` / `xgb.LoadBytes` / `xgb.LoadReader`，根包 `XGEnsembleFromFile` | JSON、UBJSON（XGBoost 1.6+ / 2.x / 3.x） | gbtree、dart、gblinear；多分类、vector-leaf 多目标、类别分裂、缺失值、迭代范围、TreeSHAP / FeatureImportance | 不支持旧版 XGBoost 二进制（由根包 legacy 路径处理）；自定义 objective 不支持 |
-| ONNX | `xgb.LoadONNX` / `xgb.LoadONNXBytes`，`xgb.Load` / 根包自动识别 | ONNX `ai.onnx.ml` `TreeEnsembleClassifier`、`TreeEnsembleRegressor` | 二分类、多分类、回归、多输出（vector-leaf / 多 target）、类别/数值节点、缺失值路由、常见后处理、无状态包装节点 | 见第 5 节；无训练统计，因此 TreeSHAP / gain / cover 不可用 |
+| ONNX | `xgb.LoadONNX` / `xgb.LoadONNXBytes`，`xgb.Load` / 根包自动识别 | ONNX `ai.onnx.ml` `TreeEnsemble`、`TreeEnsembleClassifier`、`TreeEnsembleRegressor` | 二分类、多分类、回归、多输出（vector-leaf / 多 target）、数值/类别/成员集合节点、缺失值路由、常见后处理、无状态包装节点、`*_as_tensor` 属性 | 见第 5 节；无训练统计，因此 TreeSHAP / gain / cover 不可用 |
 | LightGBM | 根包 `LGEnsembleFromFile` / `FromReader` | text、JSON；版本 `v2`、`v3`、`v4` | gbdt、rf、dart、linear tree；多分类、类别分裂、完整 objective 输出转换 | 不解析 LightGBM 旧版二进制之外的私有扩展；`custom` objective 输出 raw |
 | scikit-learn | 根包 `SKEnsembleFromFile` / `SKEnsembleFromReader` | pickle protocol `0`、`4`、`5`；NumPy 1.x / 2.x dtype | GBDT、DecisionTree、ExtraTree、RandomForest、ExtraTrees、HistGradientBoosting | 字符串/对象类别、自定义 `init_`、自定义 loss、Pipeline、任意 Python 预处理器不支持 |
 | 旧版 XGBoost 二进制 | 根包 `XGEnsembleFromFile` / `XGEnsembleFromReader` | legacy binary | gbtree、gblinear、dart；多分类、缺失值 | 保持旧实现语义与线程限制；新模型建议使用原生 JSON/UBJSON 或 ONNX |
@@ -75,6 +75,12 @@
 
 ### 5.1 支持的节点与图结构
 
+- `TreeEnsemble`（`ai.onnx.ml` opset 5）
+  - 节点模式：`BRANCH_LEQ`、`BRANCH_LT`、`BRANCH_GTE`、`BRANCH_GT`、`BRANCH_EQ`、`BRANCH_NEQ`、`BRANCH_MEMBER`
+  - `BRANCH_MEMBER` 使用 `membership_values`（`NaN` 分隔多个集合），按精确浮点集合成员判断（支持负数、小数；`NaN` 输入走缺失值路由）
+  - `n_targets`（单/多输出）、`leaf_targetids` / `leaf_weights`
+  - `aggregate_function`：`SUM`、`AVERAGE`（`MIN`、`MAX` 明确拒绝）
+  - `nodes_missing_value_tracks_true`
 - `TreeEnsembleClassifier`
 - `TreeEnsembleRegressor`
   - `n_targets`（单/多输出）
@@ -82,8 +88,9 @@
   - `base_values`（单值广播或逐 target）
   - 多 target 叶子：自动生成 vector-leaf 树或标量 target 树
 - 节点模式：`LEAF`、`BRANCH_LT`、`BRANCH_LEQ`、`BRANCH_GT`、`BRANCH_GTE`、`BRANCH_EQ`、`BRANCH_NEQ`
-- 缺失值：`nodes_missing_value_tracks_true`
-- `post_transform`：`NONE`、`LOGISTIC`、`SOFTMAX`（`PROBIT`、`SOFTMAX_ZERO` 拒绝）
+- 缺失值：`nodes_missing_value_tracks_true`（`BRANCH_NEQ` 对 `NaN` 视为 true，与 ONNX Runtime 一致）
+- 基于 tensor 的属性变体：`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`
+- `post_transform`：`NONE`、`LOGISTIC`、`SOFTMAX`（`PROBIT`、`SOFTMAX_ZERO` 拒绝）；`TreeEnsemble` 的整数编码与 ONNX Runtime 一致：`0=NONE`、`1=LOGISTIC`、`2=SOFTMAX`、`3=SOFTMAX_ZERO`、`4=PROBIT`（ONNX schema 文档中 `1/2` 的文字顺序与 ONNX Runtime 实际枚举相反，Boostree 选择与 ONNX Runtime 对齐以便影子对比）
 - 图包装节点：
   - 支持无状态透传：`Identity`、`Cast`、`ZipMap`、单输入 `Concat`
   - `ZipMap` 仅作为输出格式包装；Boostree 仍返回概率张量视图，不返回 ONNX map 对象
@@ -93,7 +100,6 @@
 
 ### 5.2 不支持的 ONNX 项
 
-- 基于 tensor 的属性变体：`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`
 - `aggregate_function`：`MIN`、`MAX`
 - `post_transform`：`PROBIT`、`SOFTMAX_ZERO`
 - 图中有多个 tree ensemble 节点
@@ -104,6 +110,7 @@
 
 | 模型 | `Predict` 输出 |
 |---|---|
+| `TreeEnsemble` | 每行 `n_targets` 个值；`SUM` 为各树贡献之和，`AVERAGE` 按树数平均，`post_transform` 在聚合后应用 |
 | `TreeEnsembleClassifier` 二分类 logistic | 每行 1 个正类概率 `p1`（对应 ONNX `[batch, 2]` 第二列） |
 | `TreeEnsembleClassifier` 多分类 softmax | 每行 `num_class` 个概率 |
 | `TreeEnsembleRegressor` | 每行 `n_targets` 个值，按 `post_transform` 转换 |

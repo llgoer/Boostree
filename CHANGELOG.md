@@ -12,9 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - ONNX support extensions:
+  - `TreeEnsemble` (ai.onnx.ml opset 5) with numeric branch modes, `BRANCH_MEMBER` exact float `membership_values`, missing-value routing, `SUM` / `AVERAGE` aggregation, multi-target output and post transforms.
   - `TreeEnsembleRegressor` with single/multi-output (multi-target / vector-leaf) models and `SUM` / `AVERAGE` aggregation.
+  - `*_as_tensor` attribute variants (`nodes_values_as_tensor`, `target_weights_as_tensor`, `class_weights_as_tensor`, `base_values_as_tensor`) for classifier and regressor nodes.
   - Stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat`; unsupported wrapper errors include the concrete `op_type` and node name.
-  - Detailed errors for unsupported nodes/attributes, `*_as_tensor` variants and multi-input `Concat`.
+  - `BRANCH_NEQ` NaN routing matches ONNX Runtime; detailed errors for unsupported nodes/attributes and multi-input `Concat`.
+- scikit-learn preprocessing hardening: unsupported `ColumnTransformer` transformers (for example `StandardScaler` or `np.log1p`) now fail with a clear error instead of being treated as pass-through; fixed pickle protocol 4 list memoization used by `ColumnTransformer.transformers_`.
 - Modern XGBoost API:
   - Zero-allocation single-row `PredictOne`.
   - `ValidateFeatureCount` helper for early feature-count checks.
@@ -27,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Documentation
 
 - Modern XGBoost output shapes, missing-sentinel conversion example and `LoadReader` memory notes in README.
+- ONNX `TreeEnsemble`, `*_as_tensor` attribute support and updated `post_transform` / membership semantics in README and compatibility matrix.
 - Native XGBoost vs ONNX differences for default iteration range, `base_score` and DART / `num_parallel_tree`.
 
 ## v20261224

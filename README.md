@@ -19,9 +19,9 @@ The repository contains two APIs:
 
 - The root package `boostree` keeps the long-standing unified `Ensemble` API for
   LightGBM, legacy XGBoost binary, scikit-learn pickle and modern XGBoost models.
-  Loading functions automatically detect XGBoost JSON/UBJSON models.
+  Loading functions automatically detect XGBoost JSON/UBJSON/ONNX models.
 - The `xgb` package provides a focused, `float32`-native runtime for modern
-  XGBoost models (XGBoost 1.6+/2.x/3.x JSON and UBJSON).
+  XGBoost models (XGBoost 1.6+/2.x/3.x JSON, UBJSON and ONNX).
 
 **NOTE**: Before `1.0.0` release the API is subject to change.
 
@@ -75,12 +75,11 @@ The repository contains two APIs:
     `survival:cox`, `reg:normal`, `reg:quantileerror` and `reg:expectileerror`
     (multi-alpha sorting / cumulative SoftPlus transforms and vector
     `ProbToMargin`), and identity-link regression/ranking objectives
-- ONNX legacy import (`xgb` package and root auto-detection):
-  - `OnnxMLTools` / XGBoost `TreeEnsembleClassifier` and `TreeEnsembleRegressor` models
+- ONNX import (`xgb` package and root auto-detection):
+  - `TreeEnsemble` (ai.onnx.ml opset 5) plus `OnnxMLTools` / XGBoost `TreeEnsembleClassifier` and `TreeEnsembleRegressor` models
   - binary logistic, multiclass softmax, regression and multi-output models (multi-target / vector-leaf; `aggregate_function` supports `SUM` and `AVERAGE`)
-  - `LEAF`, `BRANCH_LT`, `BRANCH_LEQ`, `BRANCH_GT`, `BRANCH_GTE`,
-    `BRANCH_EQ` and `BRANCH_NEQ` nodes, missing-value branch tracking;
-    unknown node modes are rejected before tree construction
+  - `LEAF`, `BRANCH_LT`, `BRANCH_LEQ`, `BRANCH_GT`, `BRANCH_GTE`, `BRANCH_EQ` and `BRANCH_NEQ` nodes plus `BRANCH_MEMBER` with exact float `membership_values`, missing-value branch tracking; unknown node modes are rejected before tree construction
+  - `*_as_tensor` attribute variants for `nodes_values`, `target_weights`, `class_weights` and `base_values`
   - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view); unsupported nodes report the concrete `op_type` and node name
   - pure Go protobuf parsing, no ONNX Runtime dependency
 - Legacy XGBoost binary:
@@ -220,7 +219,7 @@ model has a `best_iteration` attribute, the default iteration range is
 `PredictOptions{AllIterations: true}` or `IterationEnd` to override it, and
 `PredictOptions{OutputMargin: true}` to obtain raw margins.
 
-For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsembleRegressor` returns `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
+For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsemble` and `TreeEnsembleRegressor` return `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `TreeEnsemble` supports numeric branch modes and `BRANCH_MEMBER` (exact float set membership). `*_as_tensor` attributes are supported, and `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
 
 ### Parallel, sparse and base-margin prediction
 
@@ -340,7 +339,7 @@ Single thread:
   same caveats as the original implementation.
 - Non-NaN missing-value sentinels must be converted to `NaN` by the caller
   before prediction.
-- ONNX import supports a single `TreeEnsembleClassifier` or `TreeEnsembleRegressor` node with `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` / `BRANCH_EQ` / `BRANCH_NEQ` nodes and `LOGISTIC` / `SOFTMAX` / `NONE` post transforms; `TreeEnsembleRegressor` supports `aggregate_function` `SUM` / `AVERAGE` (`MIN` / `MAX` are rejected). `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted; multi-input `Concat`, unknown wrapper nodes, tensor-backed attribute variants (`*_as_tensor`) and unknown node modes are rejected with the concrete `op_type` / node name / attribute name.
+- ONNX import supports a single `TreeEnsemble`, `TreeEnsembleClassifier` or `TreeEnsembleRegressor` node. Numeric branch modes `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` / `BRANCH_EQ` / `BRANCH_NEQ` and `TreeEnsemble` `BRANCH_MEMBER` are supported; `post_transform` supports `NONE` / `LOGISTIC` / `SOFTMAX` (`TreeEnsemble` integer codes follow ONNX Runtime: `1=LOGISTIC`, `2=SOFTMAX`); `aggregate_function` supports `SUM` / `AVERAGE` (`MIN` / `MAX` are rejected). `*_as_tensor` attribute variants and `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted. Multi-input `Concat`, unknown wrapper nodes, unknown node modes, `MIN`/`MAX` aggregation and `PROBIT` / `SOFTMAX_ZERO` post transforms are rejected with the concrete `op_type` / node name / attribute name.
 - Cross-format default behavior: native XGBoost JSON/UBJSON with `best_iteration` defaults to `best_iteration+1`; ONNX usually has no such attribute and uses all iterations. Fix behavior with `LoadOptions.IgnoreBestIteration` or `PredictOptions.AllIterations` / `IterationEnd`. See `docs/compatibility-matrix.md` for `base_score` (XGBoost 1.x vs 2.x/3.x) and DART / `num_parallel_tree` differences.
 - ONNX models do not contain training statistics, so TreeSHAP and gain/cover
   importance return an error for them (weight importance still works).

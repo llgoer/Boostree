@@ -260,47 +260,224 @@ func parsePreprocessor(obj interface{}) (*SklearnPreprocessor, error) {
 			out.NFeaturesIn = n
 		}
 	}
-	for _, item := range items {
-		tuple, ok := item.(Tuple)
-		if !ok || len(tuple) < 3 {
-			continue
-		}
-		name, _ := toString(tuple[0])
-		if name == "remainder" {
-			continue
-		}
-		transformer := tuple[1]
-		colsObj := tuple[2]
-		cols, err := parseColumnSelector(colsObj)
-		if err != nil {
-			return nil, fmt.Errorf("transformer %s columns: %w", name, err)
-		}
-		enc, encErr := parseOrdinalEncoder(transformer)
-		if encErr == nil && enc != nil {
-			for i, col := range cols {
-				if i < len(enc.Categories) {
-					out.Categories = append(out.Categories, enc.Categories[i])
-				} else {
-					out.Categories = append(out.Categories, nil)
-				}
-				catIdx := len(out.Categories) - 1
-				out.OutputSource = append(out.OutputSource, col)
-				out.OutputIsCategorical = append(out.OutputIsCategorical, true)
-				out.OutputCategoryIndex = append(out.OutputCategoryIndex, catIdx)
-			}
-			continue
-		}
-		// Numerical/passthrough transformer: copy selected columns.
+	appendPassthrough := func(cols []int) {
 		for _, col := range cols {
 			out.OutputSource = append(out.OutputSource, col)
 			out.OutputIsCategorical = append(out.OutputIsCategorical, false)
 			out.OutputCategoryIndex = append(out.OutputCategoryIndex, -1)
 		}
 	}
+	for _, item := range items {
+		tuple, ok := item.(Tuple)
+		if !ok || len(tuple) < 3 {
+			return nil, fmt.Errorf("invalid sklearn ColumnTransformer entry %T", item)
+		}
+		name, _ := toString(tuple[0])
+		transformer := tuple[1]
+		if transformer == nil {
+			continue
+		}
+		if _, isNone := transformer.(None); isNone {
+			continue
+		}
+		if selector, err := toString(transformer); err == nil {
+			switch strings.ToLower(strings.TrimSpace(selector)) {
+			case "", "drop":
+				continue
+			case "passthrough":
+				cols, err := parseColumnSelector(tuple[2])
+				if err != nil {
+					return nil, fmt.Errorf("transformer %q columns: %w", name, err)
+				}
+				appendPassthrough(cols)
+				continue
+			default:
+				return nil, fmt.Errorf("unsupported sklearn preprocessor transformer %q selector %q (supported: drop, passthrough, OrdinalEncoder, check_array FunctionTransformer)", name, selector)
+			}
+		}
+		cls, err := sklearnTransformerClassName(transformer)
+		if err != nil {
+			return nil, fmt.Errorf("transformer %q: %w", name, err)
+		}
+		cols, err := parseColumnSelector(tuple[2])
+		if err != nil {
+			return nil, fmt.Errorf("transformer %q (%s) columns: %w", name, cls, err)
+		}
+		switch cls {
+		case "OrdinalEncoder":
+			enc, err := parseOrdinalEncoder(transformer)
+			if err != nil {
+				return nil, fmt.Errorf("transformer %q (%s): %w", name, cls, err)
+			}
+			if enc == nil || len(enc.Categories) == 0 {
+				return nil, fmt.Errorf("transformer %q (%s): no categories_", name, cls)
+			}
+			if len(enc.Categories) != len(cols) {
+				return nil, fmt.Errorf("transformer %q (%s): categories length %d != selected columns %d", name, cls, len(enc.Categories), len(cols))
+			}
+			for i, col := range cols {
+				catIdx := len(out.Categories)
+				out.Categories = append(out.Categories, enc.Categories[i])
+				out.OutputSource = append(out.OutputSource, col)
+				out.OutputIsCategorical = append(out.OutputIsCategorical, true)
+				out.OutputCategoryIndex = append(out.OutputCategoryIndex, catIdx)
+			}
+		case "FunctionTransformer":
+			ok, err := isNoopCheckArrayTransformer(transformer)
+			if err != nil {
+				return nil, fmt.Errorf("transformer %q (%s): %w", name, cls, err)
+			}
+			if !ok {
+				return nil, fmt.Errorf("unsupported sklearn preprocessor transformer %q (%s): only no-op/check_array FunctionTransformer is supported", name, cls)
+			}
+			appendPassthrough(cols)
+		default:
+			return nil, fmt.Errorf("unsupported sklearn preprocessor transformer %q (%s): only OrdinalEncoder, passthrough/drop and check_array FunctionTransformer are supported", name, cls)
+		}
+	}
 	return out, nil
 }
 
+func sklearnTransformerClassName(obj interface{}) (string, error) {
+	g, err := classGlobalOf(obj)
+	if err != nil {
+		return "", err
+	}
+	return g.Name, nil
+}
+
+// isNoopCheckArrayTransformer allows the FunctionTransformer emitted by
+// scikit-learn's HistGradientBoosting categorical pipeline (and equivalent
+// no-op transformers) while rejecting scaling/encoding callables that would
+// silently change feature values.
+func isNoopCheckArrayTransformer(obj interface{}) (bool, error) {
+	state, err := stateDictOf(obj)
+	if err != nil {
+		return false, err
+	}
+	if !isEmptyPickleValue(state["kw_args"]) || !isEmptyPickleValue(state["inv_kw_args"]) {
+		return false, nil
+	}
+	if !isEmptyPickleValue(state["inverse_func"]) {
+		return false, nil
+	}
+	funcObj, ok := state["func"]
+	if !ok || isEmptyPickleValue(funcObj) {
+		return true, nil
+	}
+	foundCheckArray := false
+	var walk func(interface{}) error
+	walk = func(x interface{}) error {
+		switch v := x.(type) {
+		case Global:
+			if v.Module == "functools" && v.Name == "partial" {
+				return nil
+			}
+			if v.Module == "sklearn.utils.validation" && v.Name == "check_array" {
+				foundCheckArray = true
+				return nil
+			}
+			if v.Module == "numpy" && (strings.HasPrefix(v.Name, "float") || strings.HasPrefix(v.Name, "int") || v.Name == "bool_" || v.Name == "dtype") {
+				return nil
+			}
+			return fmt.Errorf("unsupported FunctionTransformer callable %s.%s", v.Module, v.Name)
+		case Build:
+			if err := walk(v.Object); err != nil {
+				return err
+			}
+			return walk(v.Args)
+		case *Build:
+			if err := walk(v.Object); err != nil {
+				return err
+			}
+			return walk(v.Args)
+		case Reduce:
+			if err := walk(v.Callable); err != nil {
+				return err
+			}
+			for _, a := range v.Args {
+				if err := walk(a); err != nil {
+					return err
+				}
+			}
+			return nil
+		case *Reduce:
+			return walk(*v)
+		case Tuple:
+			for _, a := range v {
+				if err := walk(a); err != nil {
+					return err
+				}
+			}
+			return nil
+		case List:
+			for _, a := range v {
+				if err := walk(a); err != nil {
+					return err
+				}
+			}
+			return nil
+		case Dict:
+			for k, val := range v {
+				if err := walk(val); err != nil {
+					return err
+				}
+				_ = k
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	if err := walk(funcObj); err != nil {
+		return false, err
+	}
+	if !foundCheckArray {
+		return false, fmt.Errorf("FunctionTransformer func must be check_array or None")
+	}
+	return true, nil
+}
+
+func isEmptyPickleValue(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case None:
+		return true
+	case Dict:
+		return len(x) == 0
+	case string:
+		return x == ""
+	case Unicode:
+		return len(x) == 0
+	}
+	return false
+}
+
 func parseColumnSelector(obj interface{}) ([]int, error) {
+	if list, ok := obj.(List); ok {
+		out := make([]int, 0, len(list))
+		for _, v := range list {
+			n, err := toInt(v)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	}
+	if tuple, ok := obj.(Tuple); ok {
+		out := make([]int, 0, len(tuple))
+		for _, v := range tuple {
+			n, err := toInt(v)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	}
 	arr, err := parseNumpyArrayAny(obj)
 	if err != nil {
 		return nil, err

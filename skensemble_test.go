@@ -217,6 +217,18 @@ func TestSklearn110OptionsAndErrors(t *testing.T) {
 	if _, err := SKEnsembleFromFile(filepath.Join("testdata", "sklearn110", "does-not-exist.model"), false); err == nil {
 		t.Fatalf("expected file error")
 	}
+	for _, tc := range []struct {
+		file string
+		want string
+	}{
+		{"hgb_bad_scaler_p4.model", "StandardScaler"},
+		{"hgb_bad_function_p4.model", "log1p"},
+	} {
+		_, err := SKEnsembleFromFile(filepath.Join("testdata", "sklearn110", tc.file), false)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: expected unsupported transformer error containing %q, got %v", tc.file, tc.want, err)
+		}
+	}
 }
 
 func TestSklearn110PredictCSR(t *testing.T) {

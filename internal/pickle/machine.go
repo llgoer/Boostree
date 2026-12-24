@@ -1,5 +1,7 @@
 package pickle
 
+import "reflect"
+
 // machine represents pickle abstract machine with stack, marks and
 // memory. It's used to represent unpickled object state while reading pickle file
 // command by command.
@@ -76,4 +78,38 @@ func (m *machine) memoize() uint64 {
 	m.memoNext++
 	m.memory[id] = m.top()
 	return id
+}
+
+// replaceListRefs updates stack and memo references that point at the old
+// slice header after append/APPENDS. Pickle protocol 4 may memoize an empty
+// list before filling it; without this, BINGET returns the stale empty slice.
+func (m *machine) replaceListRefs(oldList, newList List) {
+	oldPtr := listDataPtr(oldList)
+	if oldPtr == 0 {
+		return
+	}
+	matches := func(v interface{}) bool {
+		l, ok := v.(List)
+		if !ok || len(l) != len(oldList) {
+			return false
+		}
+		return listDataPtr(l) == oldPtr
+	}
+	for i, v := range m.stack {
+		if matches(v) {
+			m.stack[i] = newList
+		}
+	}
+	for id, v := range m.memory {
+		if matches(v) {
+			m.memory[id] = newList
+		}
+	}
+}
+
+func listDataPtr(l List) uintptr {
+	if cap(l) == 0 {
+		return 0
+	}
+	return reflect.ValueOf(l[:1]).Pointer()
 }

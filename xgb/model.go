@@ -26,8 +26,8 @@ const (
 	FormatJSON
 	// FormatUBJ is XGBoost's UBJSON model format.
 	FormatUBJ
-	// FormatONNX is an ONNX TreeEnsembleClassifier model (typically produced
-	// by onnxmltools from XGBoost).
+	// FormatONNX is an ONNX tree ensemble model (TreeEnsemble,
+	// TreeEnsembleClassifier or TreeEnsembleRegressor).
 	FormatONNX
 )
 
@@ -260,8 +260,8 @@ func (m *Model) NLeaves() []int {
 }
 
 // Load reads an XGBoost JSON/UBJSON or ONNX model from path. The format is
-// detected from the file contents (JSON, UBJSON, or ONNX TreeEnsembleClassifier /
-// TreeEnsembleRegressor).
+// detected from the file contents (JSON, UBJSON, or ONNX TreeEnsemble /
+// TreeEnsembleClassifier / TreeEnsembleRegressor).
 func Load(path string) (*Model, error) {
 	return LoadWithOptions(path, LoadOptions{})
 }
@@ -280,13 +280,13 @@ func LoadWithOptions(path string, opts LoadOptions) (*Model, error) {
 	return m, nil
 }
 
-// LoadBytes reads an XGBoost JSON/UBJSON or ONNX TreeEnsembleClassifier /
-// TreeEnsembleRegressor model from memory.
+// LoadBytes reads an XGBoost JSON/UBJSON or ONNX TreeEnsemble /
+// TreeEnsembleClassifier / TreeEnsembleRegressor model from memory.
 func LoadBytes(data []byte) (*Model, error) {
 	return LoadBytesWithOptions(data, LoadOptions{})
 }
 
-// LoadBytesWithOptions reads an XGBoost JSON/UBJSON or ONNX
+// LoadBytesWithOptions reads an XGBoost JSON/UBJSON or ONNX TreeEnsemble /
 // TreeEnsembleClassifier / TreeEnsembleRegressor model from memory with the
 // given loading options.
 func LoadBytesWithOptions(data []byte, opts LoadOptions) (*Model, error) {

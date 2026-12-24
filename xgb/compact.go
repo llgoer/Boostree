@@ -82,7 +82,7 @@ func compactEligibleTree(t *Tree) bool {
 		return false
 	}
 	for _, st := range t.SplitType {
-		if st == 1 {
+		if st != 0 {
 			return false
 		}
 	}

@@ -16,7 +16,7 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
 本仓库提供两套 API：
 
 - 根包 `boostree`：保留长期使用的统一 `Ensemble` API，支持 LightGBM、旧版 XGBoost 二进制模型、scikit-learn pickle 模型以及现代 XGBoost 模型。加载函数会自动识别 XGBoost JSON/UBJSON/ONNX 格式。
-- `xgb` 包：面向现代 XGBoost 模型的独立 `float32` 原生推理运行时，支持 XGBoost 1.6+/2.x/3.x 的 JSON、UBJSON 以及 `TreeEnsembleClassifier` ONNX 模型。
+- `xgb` 包：面向现代 XGBoost 模型的独立 `float32` 原生推理运行时，支持 XGBoost 1.6+/2.x/3.x 的 JSON、UBJSON 以及 `TreeEnsemble` / `TreeEnsembleClassifier` / `TreeEnsembleRegressor` ONNX 模型。
 
 **注意**：在 `1.0.0` 发布之前，API 仍可能调整。
 
@@ -50,10 +50,11 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 支持 DART 的 `weight_drop`（现代与 legacy `dart` JSON 结构）
   - 支持 `gblinear` JSON 模型
   - 支持的目标函数：`binary:logistic`、`reg:logistic`、`binary:logitraw`、`multi:softprob`、`multi:softmax`、`count:poisson`、`reg:gamma`、`reg:tweedie`、`reg:squaredlog1perror`、`binary:hinge`、`survival:aft`、`survival:cox`、`reg:normal`、`reg:quantileerror`、`reg:expectileerror`（多 alpha 排序/累积 SoftPlus 变换与向量 `ProbToMargin`），以及恒等映射的回归/排序目标函数
-- ONNX 旧模型导入（`xgb` 包及根包自动识别）：
-  - 支持 `OnnxMLTools` / XGBoost 导出的 `TreeEnsembleClassifier` 与 `TreeEnsembleRegressor`
+- ONNX 导入（`xgb` 包及根包自动识别）：
+  - 支持 `TreeEnsemble`（ai.onnx.ml opset 5）以及 `OnnxMLTools` / XGBoost 导出的 `TreeEnsembleClassifier` 与 `TreeEnsembleRegressor`
   - 支持二分类 logistic、多分类 softmax、回归与多输出（多 target / vector-leaf；`aggregate_function` 支持 `SUM`、`AVERAGE`）
-  - 支持 `LEAF`、`BRANCH_LT`、`BRANCH_LEQ`、`BRANCH_GT`、`BRANCH_GTE`、`BRANCH_EQ`、`BRANCH_NEQ` 节点及缺失值分支跟踪；未知节点模式会在构建树之前明确拒绝
+  - 支持 `LEAF`、`BRANCH_LT`、`BRANCH_LEQ`、`BRANCH_GT`、`BRANCH_GTE`、`BRANCH_EQ`、`BRANCH_NEQ` 节点，以及基于精确浮点 `membership_values` 的 `BRANCH_MEMBER` 节点；支持缺失值分支跟踪，未知节点模式会在构建树之前明确拒绝
+  - 支持 `nodes_values`、`target_weights`、`class_weights` 与 `base_values` 的 `*_as_tensor` 属性变体
   - 支持无状态包装节点 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat`；`ZipMap` 包装时仍返回树输出的概率张量语义（不返回 ONNX map）；不支持的节点会报出具体 `op_type` 和节点名
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
 - 旧版 XGBoost 二进制模型：
@@ -223,7 +224,7 @@ if err != nil {
 }
 ```
 
-对于由 XGBoost 二分类 logistic 模型转换得到的 ONNX `TreeEnsembleClassifier`，`model.Predict` 返回每行正类概率 `p1`，与常见 ONNX 推理结果中取 `[batch, 2]` 第二列的概率语义一致。`TreeEnsembleRegressor` 返回每行 `n_targets` 个值；`aggregate_function` 支持 `SUM` / `AVERAGE`。支持 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点（`ZipMap` 仍返回概率张量视图）。加载时也可直接使用 `xgb.Load` 或 `boostree.XGEnsembleFromFile` 自动识别 `.onnx`。
+对于由 XGBoost 二分类 logistic 模型转换得到的 ONNX `TreeEnsembleClassifier`，`model.Predict` 返回每行正类概率 `p1`，与常见 ONNX 推理结果中取 `[batch, 2]` 第二列的概率语义一致。`TreeEnsemble` 与 `TreeEnsembleRegressor` 返回每行 `n_targets` 个值；`aggregate_function` 支持 `SUM` / `AVERAGE`。`TreeEnsemble` 支持数值比较模式与 `BRANCH_MEMBER`（精确浮点集合成员判断）。支持 `*_as_tensor` 属性变体及 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点（`ZipMap` 仍返回概率张量视图）。加载时也可直接使用 `xgb.Load` 或 `boostree.XGEnsembleFromFile` 自动识别 `.onnx`。
 
 ## 文档
 
@@ -276,7 +277,7 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - `PredictContribs`/`PredictInteractions` 与 gain/cover 重要性需要 `LoadOptions{KeepStats: true}`；默认预测加载保持低内存，仅在需要时解码 `sum_hessian`/`loss_changes`（以及非 vector 树的 `base_weights`）。
 - 旧版 XGBoost 的多输入多输出及多线程预测具有与原实现相同的限制。
 - 非 `NaN` 的缺失值哨兵需要调用方在预测前转换为 `NaN`。
-- ONNX 导入支持单个 `TreeEnsembleClassifier` 或 `TreeEnsembleRegressor` 节点，节点模式支持 `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` / `BRANCH_EQ` / `BRANCH_NEQ`，后处理为 `LOGISTIC` / `SOFTMAX` / `NONE`；`TreeEnsembleRegressor` 的 `aggregate_function` 支持 `SUM` / `AVERAGE`，`MIN` / `MAX` 会被拒绝。支持 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点；多输入 `Concat`、未知包装节点、基于 tensor 的属性变体（`*_as_tensor`）与未知节点模式会被拒绝，并在错误中给出具体 `op_type` / 节点名 / 属性名。
+- ONNX 导入支持单个 `TreeEnsemble`、`TreeEnsembleClassifier` 或 `TreeEnsembleRegressor` 节点。数值模式 `LEAF` / `BRANCH_LT` / `BRANCH_LEQ` / `BRANCH_GT` / `BRANCH_GTE` / `BRANCH_EQ` / `BRANCH_NEQ` 及 `TreeEnsemble` 的 `BRANCH_MEMBER` 均受支持；`post_transform` 支持 `NONE` / `LOGISTIC` / `SOFTMAX`（`TreeEnsemble` 整数编码与 ONNX Runtime 一致：`1=LOGISTIC`、`2=SOFTMAX`）；`aggregate_function` 支持 `SUM` / `AVERAGE`（`MIN` / `MAX` 会被拒绝）。支持 `*_as_tensor` 属性变体以及 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点；多输入 `Concat`、未知包装节点、未知节点模式、`MIN`/`MAX` 聚合与 `PROBIT` / `SOFTMAX_ZERO` 后处理会被拒绝，并在错误中给出具体 `op_type` / 节点名 / 属性名。
 - 跨格式默认行为差异：原生 XGBoost JSON/UBJSON 若含 `best_iteration` 默认使用 `best_iteration+1`；ONNX 通常没有该属性，默认使用全部迭代。用 `LoadOptions.IgnoreBestIteration` 或 `PredictOptions.AllIterations` / `IterationEnd` 固定行为。`base_score` 在 XGBoost 1.x 与 2.x/3.x 中的口径、DART / `num_parallel_tree` 在 ONNX 中的表示差异见 `docs/compatibility-matrix.md`。
 - ONNX 模型不包含训练统计，因此 TreeSHAP 与 gain/cover 重要性会返回错误（Weight 重要性仍可用）。
 - 含类别分裂、非 `<` 的 ONNX 比较算子或不支持阈值的树会从紧凑锁步内核回退到标量遍历，结果保持一致。

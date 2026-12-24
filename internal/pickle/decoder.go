@@ -433,7 +433,9 @@ loop:
 			objs := d.machine.popMark()
 			d.machine.push(append(List{}, objs...))
 		case opEmptyList:
-			d.machine.push(List{})
+			// Give each empty list a unique backing array so memo references
+			// can be updated when APPENDS/APPEND fills it later.
+			d.machine.push(make(List, 0, 4))
 		case opAppend:
 			el := d.machine.pop()
 			if len(d.machine.stack) == 0 {
@@ -444,7 +446,9 @@ loop:
 			if err != nil {
 				return nil, err
 			}
+			oldList := list
 			list = append(list, el)
+			d.machine.replaceListRefs(oldList, list)
 			d.machine.push(list)
 		case opAppends:
 			els := d.machine.popMark()
@@ -456,7 +460,9 @@ loop:
 			if err != nil {
 				return nil, err
 			}
+			oldList := list
 			list = append(list, els...)
+			d.machine.replaceListRefs(oldList, list)
 			d.machine.push(list)
 		case opEmptyDict:
 			d.machine.push(make(Dict))

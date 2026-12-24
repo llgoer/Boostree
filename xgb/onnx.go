@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// LoadONNX loads an ONNX TreeEnsembleClassifier or TreeEnsembleRegressor model
-// from path.
+// LoadONNX loads an ONNX TreeEnsemble, TreeEnsembleClassifier or
+// TreeEnsembleRegressor model from path.
 func LoadONNX(path string) (*Model, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -23,8 +23,8 @@ func LoadONNX(path string) (*Model, error) {
 	return m, nil
 }
 
-// LoadONNXBytes parses an ONNX TreeEnsembleClassifier or TreeEnsembleRegressor
-// model from memory.
+// LoadONNXBytes parses an ONNX TreeEnsemble, TreeEnsembleClassifier or
+// TreeEnsembleRegressor model from memory.
 func LoadONNXBytes(data []byte) (*Model, error) {
 	m, err := parseONNXModel(data)
 	if err != nil {
@@ -33,9 +33,9 @@ func LoadONNXBytes(data []byte) (*Model, error) {
 	return m, nil
 }
 
-// Minimal protobuf reader for the ONNX messages needed by
-// TreeEnsembleClassifier. ONNX uses standard protobuf wire types, so a small
-// hand-written decoder avoids any external dependency.
+// Minimal protobuf reader for the ONNX messages needed by the tree ensemble
+// operators. ONNX uses standard protobuf wire types, so a small hand-written
+// decoder avoids any external dependency.
 type pbReader struct {
 	data []byte
 	pos  int
@@ -126,6 +126,18 @@ type onnxAttribute struct {
 	floats  []float32
 	ints    []int64
 	strings []string
+	t       *onnxTensor
+}
+
+type onnxTensor struct {
+	dims       []int64
+	dataType   int32
+	rawData    []byte
+	floatData  []float32
+	int32Data  []int64
+	int64Data  []int64
+	doubleData []float64
+	stringData []string
 }
 
 type onnxNode struct {
@@ -412,6 +424,19 @@ func parseONNXAttribute(data []byte) (*onnxAttribute, error) {
 				return nil, err
 			}
 			a.s = internONNXString(b)
+		case 5: // t (TensorProto)
+			if wire != 2 {
+				return nil, fmt.Errorf("invalid attribute tensor wire type %d", wire)
+			}
+			b, err := r.readLen()
+			if err != nil {
+				return nil, err
+			}
+			t, err := parseONNXTensorProto(b)
+			if err != nil {
+				return nil, err
+			}
+			a.t = t
 		case 7: // repeated float floats (packed or repeated)
 			switch wire {
 			case 2:
@@ -504,6 +529,294 @@ func parseONNXAttribute(data []byte) (*onnxAttribute, error) {
 		}
 	}
 	return a, nil
+}
+
+func parseONNXTensorProto(data []byte) (*onnxTensor, error) {
+	t := &onnxTensor{}
+	r := &pbReader{data: data}
+	readPackedVarints := func(b []byte, dst *[]int64) error {
+		br := &pbReader{data: b}
+		for !br.done() {
+			v, err := br.readVarint()
+			if err != nil {
+				return err
+			}
+			*dst = append(*dst, int64(v))
+		}
+		return nil
+	}
+	for !r.done() {
+		field, wire, err := r.readKey()
+		if err != nil {
+			return nil, err
+		}
+		switch field {
+		case 1: // dims
+			switch wire {
+			case 0:
+				v, err := r.readVarint()
+				if err != nil {
+					return nil, err
+				}
+				t.dims = append(t.dims, int64(v))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if err := readPackedVarints(b, &t.dims); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor dims wire type %d", wire)
+			}
+		case 2: // data_type
+			if wire != 0 {
+				return nil, fmt.Errorf("invalid tensor data_type wire type %d", wire)
+			}
+			v, err := r.readVarint()
+			if err != nil {
+				return nil, err
+			}
+			t.dataType = int32(v)
+		case 4: // float_data
+			switch wire {
+			case 5:
+				b, err := r.readFixed32()
+				if err != nil {
+					return nil, err
+				}
+				t.floatData = append(t.floatData, math.Float32frombits(binary.LittleEndian.Uint32(b)))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if len(b)%4 != 0 {
+					return nil, fmt.Errorf("invalid packed float_data length %d", len(b))
+				}
+				for i := 0; i < len(b); i += 4 {
+					t.floatData = append(t.floatData, math.Float32frombits(binary.LittleEndian.Uint32(b[i:])))
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor float_data wire type %d", wire)
+			}
+		case 5: // int32_data
+			switch wire {
+			case 0:
+				v, err := r.readVarint()
+				if err != nil {
+					return nil, err
+				}
+				t.int32Data = append(t.int32Data, int64(int32(v)))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if err := readPackedVarints(b, &t.int32Data); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor int32_data wire type %d", wire)
+			}
+		case 6: // string_data
+			if wire != 2 {
+				return nil, fmt.Errorf("invalid tensor string_data wire type %d", wire)
+			}
+			b, err := r.readLen()
+			if err != nil {
+				return nil, err
+			}
+			t.stringData = append(t.stringData, string(b))
+		case 7: // int64_data
+			switch wire {
+			case 0:
+				v, err := r.readVarint()
+				if err != nil {
+					return nil, err
+				}
+				t.int64Data = append(t.int64Data, int64(v))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if err := readPackedVarints(b, &t.int64Data); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor int64_data wire type %d", wire)
+			}
+		case 9: // raw_data
+			if wire != 2 {
+				return nil, fmt.Errorf("invalid tensor raw_data wire type %d", wire)
+			}
+			b, err := r.readLen()
+			if err != nil {
+				return nil, err
+			}
+			t.rawData = b
+		case 10: // double_data
+			switch wire {
+			case 1:
+				b, err := r.readFixed64()
+				if err != nil {
+					return nil, err
+				}
+				t.doubleData = append(t.doubleData, math.Float64frombits(binary.LittleEndian.Uint64(b)))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if len(b)%8 != 0 {
+					return nil, fmt.Errorf("invalid packed double_data length %d", len(b))
+				}
+				for i := 0; i < len(b); i += 8 {
+					t.doubleData = append(t.doubleData, math.Float64frombits(binary.LittleEndian.Uint64(b[i:])))
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor double_data wire type %d", wire)
+			}
+		case 11: // uint64_data
+			switch wire {
+			case 0:
+				v, err := r.readVarint()
+				if err != nil {
+					return nil, err
+				}
+				t.int64Data = append(t.int64Data, int64(v))
+			case 2:
+				b, err := r.readLen()
+				if err != nil {
+					return nil, err
+				}
+				if err := readPackedVarints(b, &t.int64Data); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("invalid tensor uint64_data wire type %d", wire)
+			}
+		default:
+			if err := r.skip(wire); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return t, nil
+}
+
+func onnxTensorFloats(t *onnxTensor, name string) ([]float32, error) {
+	if t == nil {
+		return nil, fmt.Errorf("attribute %s has no tensor value", name)
+	}
+	switch t.dataType {
+	case 1: // FLOAT
+		if len(t.floatData) > 0 {
+			return append([]float32(nil), t.floatData...), nil
+		}
+		if len(t.rawData) > 0 {
+			if len(t.rawData)%4 != 0 {
+				return nil, fmt.Errorf("attribute %s float tensor raw_data length %d", name, len(t.rawData))
+			}
+			out := make([]float32, len(t.rawData)/4)
+			for i := range out {
+				out[i] = math.Float32frombits(binary.LittleEndian.Uint32(t.rawData[i*4:]))
+			}
+			return out, nil
+		}
+	case 11: // DOUBLE
+		if len(t.doubleData) > 0 {
+			out := make([]float32, len(t.doubleData))
+			for i, v := range t.doubleData {
+				out[i] = float32(v)
+			}
+			return out, nil
+		}
+		if len(t.rawData) > 0 {
+			if len(t.rawData)%8 != 0 {
+				return nil, fmt.Errorf("attribute %s double tensor raw_data length %d", name, len(t.rawData))
+			}
+			out := make([]float32, len(t.rawData)/8)
+			for i := range out {
+				out[i] = float32(math.Float64frombits(binary.LittleEndian.Uint64(t.rawData[i*8:])))
+			}
+			return out, nil
+		}
+	default:
+		return nil, fmt.Errorf("attribute %s tensor data_type %d is not float", name, t.dataType)
+	}
+	return nil, nil
+}
+
+func onnxTensorInts(t *onnxTensor, name string) ([]int64, error) {
+	if t == nil {
+		return nil, fmt.Errorf("attribute %s has no tensor value", name)
+	}
+	if len(t.int64Data) > 0 {
+		return append([]int64(nil), t.int64Data...), nil
+	}
+	if len(t.int32Data) > 0 {
+		return append([]int64(nil), t.int32Data...), nil
+	}
+	readRaw := func(size int, convert func([]byte) int64) ([]int64, error) {
+		if len(t.rawData)%size != 0 {
+			return nil, fmt.Errorf("attribute %s int tensor raw_data length %d", name, len(t.rawData))
+		}
+		out := make([]int64, len(t.rawData)/size)
+		for i := range out {
+			out[i] = convert(t.rawData[i*size:])
+		}
+		return out, nil
+	}
+	switch t.dataType {
+	case 2: // UINT8
+		return readRaw(1, func(b []byte) int64 { return int64(b[0]) })
+	case 3: // INT8
+		return readRaw(1, func(b []byte) int64 { return int64(int8(b[0])) })
+	case 4: // UINT16
+		return readRaw(2, func(b []byte) int64 { return int64(binary.LittleEndian.Uint16(b)) })
+	case 5: // INT16
+		return readRaw(2, func(b []byte) int64 { return int64(int16(binary.LittleEndian.Uint16(b))) })
+	case 6: // INT32
+		return readRaw(4, func(b []byte) int64 { return int64(int32(binary.LittleEndian.Uint32(b))) })
+	case 7: // INT64
+		return readRaw(8, func(b []byte) int64 { return int64(binary.LittleEndian.Uint64(b)) })
+	case 9: // BOOL
+		return readRaw(1, func(b []byte) int64 {
+			if b[0] != 0 {
+				return 1
+			}
+			return 0
+		})
+	case 1: // FLOAT (some exporters use float tensors for modes)
+		fl, err := onnxTensorFloats(t, name)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]int64, len(fl))
+		for i, v := range fl {
+			out[i] = int64(v)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("attribute %s tensor data_type %d is not integer", name, t.dataType)
+	}
+}
+
+func onnxAttrFloatVectorOrTensor(attrs map[string]*onnxAttribute, name, tensorName, nodeType string) ([]float32, bool, error) {
+	if a, ok := attrs[tensorName]; ok {
+		v, err := onnxTensorFloats(a.t, tensorName)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid ONNX %s attribute %s: %w", nodeType, tensorName, err)
+		}
+		return v, true, nil
+	}
+	if a, ok := attrs[name]; ok {
+		return a.floats, true, nil
+	}
+	return nil, false, nil
 }
 
 func parseONNXValueInfo(data []byte) (onnxValueInfo, error) {
@@ -765,7 +1078,7 @@ func parseONNXModel(data []byte) (*Model, error) {
 		n := &graph.nodes[i]
 		nodeSummary = append(nodeSummary, fmt.Sprintf("%s(name=%q)", n.opType, n.name))
 		switch n.opType {
-		case "TreeEnsembleClassifier", "TreeEnsembleRegressor":
+		case "TreeEnsembleClassifier", "TreeEnsembleRegressor", "TreeEnsemble":
 			if treeNode != nil {
 				return nil, fmt.Errorf("unsupported ONNX model with multiple tree ensemble nodes: %s %q and %s %q",
 					treeNode.opType, treeNode.name, n.opType, n.name)
@@ -780,11 +1093,11 @@ func parseONNXModel(data []byte) (*Model, error) {
 					n.opType, n.name, len(n.inputs))
 			}
 		default:
-			return nil, fmt.Errorf("unsupported ONNX node op_type=%q name=%q (supported graph: one TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap or single-input Concat pass-through nodes)", n.opType, n.name)
+			return nil, fmt.Errorf("unsupported ONNX node op_type=%q name=%q (supported graph: one TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap or single-input Concat pass-through nodes)", n.opType, n.name)
 		}
 	}
 	if treeNode == nil {
-		return nil, fmt.Errorf("unsupported ONNX model: no TreeEnsembleClassifier or TreeEnsembleRegressor node (found nodes: %s)", strings.Join(nodeSummary, ", "))
+		return nil, fmt.Errorf("unsupported ONNX model: no TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor node (found nodes: %s)", strings.Join(nodeSummary, ", "))
 	}
 	var m *Model
 	switch treeNode.opType {
@@ -792,6 +1105,8 @@ func parseONNXModel(data []byte) (*Model, error) {
 		m, err = modelFromONNXClassifier(treeNode, graph)
 	case "TreeEnsembleRegressor":
 		m, err = modelFromONNXRegressor(treeNode, graph)
+	case "TreeEnsemble":
+		m, err = modelFromONNXTreEnsemble(treeNode, graph)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s node %q: %w", treeNode.opType, treeNode.name, err)
@@ -801,24 +1116,12 @@ func parseONNXModel(data []byte) (*Model, error) {
 
 func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	attrs := node.attrs
-	for _, name := range []string{"base_values_as_tensor", "class_weights_as_tensor", "nodes_values_as_tensor"} {
-		if _, ok := attrs[name]; ok {
-			return nil, fmt.Errorf("unsupported ONNX TreeEnsembleClassifier attribute %s", name)
-		}
-	}
 	intAttr := func(name string) ([]int64, bool, error) {
 		v, ok := attrs[name]
 		if !ok {
 			return nil, false, nil
 		}
 		return v.ints, true, nil
-	}
-	floatAttr := func(name string) ([]float32, bool, error) {
-		v, ok := attrs[name]
-		if !ok {
-			return nil, false, nil
-		}
-		return v.floats, true, nil
 	}
 	stringAttr := func(name string) ([]string, bool, error) {
 		v, ok := attrs[name]
@@ -844,7 +1147,7 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	if !okModes {
 		return nil, fmt.Errorf("unsupported ONNX TreeEnsembleClassifier: missing nodes_modes")
 	}
-	nodeValues, _, err := floatAttr("nodes_values")
+	nodeValues, _, err := onnxAttrFloatVectorOrTensor(attrs, "nodes_values", "nodes_values_as_tensor", "TreeEnsembleClassifier")
 	if err != nil {
 		return nil, err
 	}
@@ -865,7 +1168,8 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	if len(nodeNodeIDs) != nNodes || len(nodeFeatureIDs) != nNodes || len(nodeModes) != nNodes ||
 		len(nodeValues) != nNodes || len(nodeTrueIDs) != nNodes || len(nodeFalseIDs) != nNodes ||
 		(okMissing && len(nodeMissingTrue) != nNodes) {
-		return nil, fmt.Errorf("invalid ONNX TreeEnsembleClassifier: node attribute arrays have inconsistent lengths")
+		return nil, fmt.Errorf("invalid ONNX TreeEnsembleClassifier: node attribute arrays have inconsistent lengths (nodes_treeids=%d, nodes_nodeids=%d, nodes_featureids=%d, nodes_modes=%d, nodes_values/nodes_values_as_tensor=%d, nodes_truenodeids=%d, nodes_falsenodeids=%d, nodes_missing_value_tracks_true=%d present=%v)",
+			len(nodeTreeIDs), len(nodeNodeIDs), len(nodeFeatureIDs), len(nodeModes), len(nodeValues), len(nodeTrueIDs), len(nodeFalseIDs), len(nodeMissingTrue), okMissing)
 	}
 	if !okMissing {
 		nodeMissingTrue = make([]int64, nNodes)
@@ -890,7 +1194,7 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	classWeights, _, err := floatAttr("class_weights")
+	classWeights, _, err := onnxAttrFloatVectorOrTensor(attrs, "class_weights", "class_weights_as_tensor", "TreeEnsembleClassifier")
 	if err != nil {
 		return nil, err
 	}
@@ -902,18 +1206,9 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		return nil, fmt.Errorf("invalid ONNX TreeEnsembleClassifier: class attribute arrays have inconsistent lengths")
 	}
 
-	baseValues, _, err := floatAttr("base_values")
+	baseValues, _, err := onnxAttrFloatVectorOrTensor(attrs, "base_values", "base_values_as_tensor", "TreeEnsembleClassifier")
 	if err != nil {
 		return nil, err
-	}
-	if _, ok := attrs["base_values_as_tensor"]; ok {
-		return nil, fmt.Errorf("unsupported ONNX TreeEnsembleClassifier attribute base_values_as_tensor")
-	}
-	if _, ok := attrs["class_weights_as_tensor"]; ok {
-		return nil, fmt.Errorf("unsupported ONNX TreeEnsembleClassifier attribute class_weights_as_tensor")
-	}
-	if _, ok := attrs["nodes_values_as_tensor"]; ok {
-		return nil, fmt.Errorf("unsupported ONNX TreeEnsembleClassifier attribute nodes_values_as_tensor")
 	}
 
 	postTransform, err := onnxAttrString(attrs, "post_transform", "NONE")
@@ -1303,24 +1598,12 @@ func buildONNXTreeFromIndices(
 
 func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	attrs := node.attrs
-	for _, name := range []string{"nodes_values_as_tensor", "target_weights_as_tensor", "base_values_as_tensor"} {
-		if _, ok := attrs[name]; ok {
-			return nil, fmt.Errorf("unsupported ONNX TreeEnsembleRegressor attribute %s", name)
-		}
-	}
 	intAttr := func(name string) ([]int64, bool) {
 		v, ok := attrs[name]
 		if !ok {
 			return nil, false
 		}
 		return v.ints, true
-	}
-	floatAttr := func(name string) ([]float32, bool) {
-		v, ok := attrs[name]
-		if !ok {
-			return nil, false
-		}
-		return v.floats, true
 	}
 	nodeTreeIDs, _ := intAttr("nodes_treeids")
 	nodeNodeIDs, _ := intAttr("nodes_nodeids")
@@ -1329,7 +1612,10 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	if !okModes {
 		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: missing nodes_modes")
 	}
-	nodeValues, _ := floatAttr("nodes_values")
+	nodeValues, _, err := onnxAttrFloatVectorOrTensor(attrs, "nodes_values", "nodes_values_as_tensor", "TreeEnsembleRegressor")
+	if err != nil {
+		return nil, err
+	}
 	nodeTrueIDs, _ := intAttr("nodes_truenodeids")
 	nodeFalseIDs, _ := intAttr("nodes_falsenodeids")
 	nodeMissingTrue, okMissing := intAttr("nodes_missing_value_tracks_true")
@@ -1340,7 +1626,8 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	if len(nodeNodeIDs) != nNodes || len(nodeFeatureIDs) != nNodes || len(nodeModes) != nNodes ||
 		len(nodeValues) != nNodes || len(nodeTrueIDs) != nNodes || len(nodeFalseIDs) != nNodes ||
 		(okMissing && len(nodeMissingTrue) != nNodes) {
-		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: node attribute arrays have inconsistent lengths")
+		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: node attribute arrays have inconsistent lengths (nodes_treeids=%d, nodes_nodeids=%d, nodes_featureids=%d, nodes_modes=%d, nodes_values/nodes_values_as_tensor=%d, nodes_truenodeids=%d, nodes_falsenodeids=%d, nodes_missing_value_tracks_true=%d present=%v)",
+			len(nodeTreeIDs), len(nodeNodeIDs), len(nodeFeatureIDs), len(nodeModes), len(nodeValues), len(nodeTrueIDs), len(nodeFalseIDs), len(nodeMissingTrue), okMissing)
 	}
 	if !okMissing {
 		nodeMissingTrue = make([]int64, nNodes)
@@ -1356,12 +1643,16 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	targetTreeIDs, _ := intAttr("target_treeids")
 	targetNodeIDs, _ := intAttr("target_nodeids")
 	targetIDs, _ := intAttr("target_ids")
-	targetWeights, _ := floatAttr("target_weights")
+	targetWeights, _, err := onnxAttrFloatVectorOrTensor(attrs, "target_weights", "target_weights_as_tensor", "TreeEnsembleRegressor")
+	if err != nil {
+		return nil, err
+	}
 	if len(targetTreeIDs) == 0 {
 		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: no target entries")
 	}
 	if len(targetNodeIDs) != len(targetTreeIDs) || len(targetIDs) != len(targetTreeIDs) || len(targetWeights) != len(targetTreeIDs) {
-		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: target attribute arrays have inconsistent lengths")
+		return nil, fmt.Errorf("invalid ONNX TreeEnsembleRegressor: target attribute arrays have inconsistent lengths (target_treeids=%d, target_nodeids=%d, target_ids=%d, target_weights/target_weights_as_tensor=%d)",
+			len(targetTreeIDs), len(targetNodeIDs), len(targetIDs), len(targetWeights))
 	}
 
 	nTargets := 0
@@ -1395,7 +1686,10 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		}
 	}
 
-	baseValues, _ := floatAttr("base_values")
+	baseValues, _, err := onnxAttrFloatVectorOrTensor(attrs, "base_values", "base_values_as_tensor", "TreeEnsembleRegressor")
+	if err != nil {
+		return nil, err
+	}
 	baseScore := make([]float32, nTargets)
 	if len(baseValues) == 0 {
 		// leave zeros
@@ -1582,6 +1876,562 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		BaseScore:       baseScore,
 		Attributes:      attrsMap,
 		bestIteration:   -1,
+	}
+	return m, nil
+}
+
+func onnxTensorIntsAttr(attrs map[string]*onnxAttribute, name, nodeType string) ([]int64, bool, error) {
+	a, ok := attrs[name]
+	if !ok {
+		return nil, false, nil
+	}
+	if a.t != nil {
+		v, err := onnxTensorInts(a.t, name)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid ONNX %s attribute %s: %w", nodeType, name, err)
+		}
+		return v, true, nil
+	}
+	return a.ints, true, nil
+}
+
+func onnxTensorFloatsAttr(attrs map[string]*onnxAttribute, name, nodeType string) ([]float32, bool, error) {
+	if a, ok := attrs[name]; ok {
+		if a.t != nil {
+			v, err := onnxTensorFloats(a.t, name)
+			if err != nil {
+				return nil, false, fmt.Errorf("invalid ONNX %s attribute %s: %w", nodeType, name, err)
+			}
+			return v, true, nil
+		}
+		return a.floats, true, nil
+	}
+	return nil, false, nil
+}
+
+func modelFromONNXTreEnsemble(node *onnxNode, graph *onnxGraph) (*Model, error) {
+	const opType = "TreeEnsemble"
+	attrs := node.attrs
+	intAttr := func(name string) ([]int64, bool, error) { return onnxTensorIntsAttr(attrs, name, opType) }
+	floatAttr := func(name string) ([]float32, bool, error) { return onnxTensorFloatsAttr(attrs, name, opType) }
+
+	nodesTrueNode, ok, err := intAttr("nodes_truenodeids")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_truenodeids")
+		}
+		return nil, err
+	}
+	nodesFalseNode, ok, err := intAttr("nodes_falsenodeids")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_falsenodeids")
+		}
+		return nil, err
+	}
+	nodesTrueLeaf, ok, err := intAttr("nodes_trueleafs")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_trueleafs")
+		}
+		return nil, err
+	}
+	nodesFalseLeaf, ok, err := intAttr("nodes_falseleafs")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_falseleafs")
+		}
+		return nil, err
+	}
+	nodeFeatures, ok, err := intAttr("nodes_featureids")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_featureids")
+		}
+		return nil, err
+	}
+	treeRoots, ok, err := intAttr("tree_roots")
+	if err != nil || !ok || len(treeRoots) == 0 {
+		if err == nil {
+			err = fmt.Errorf("missing or empty tree_roots")
+		}
+		return nil, err
+	}
+	leafTargets, ok, err := intAttr("leaf_targetids")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing leaf_targetids")
+		}
+		return nil, err
+	}
+	nodesSplits, ok, err := floatAttr("nodes_splits")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_splits")
+		}
+		return nil, err
+	}
+	nodesModes, ok, err := intAttr("nodes_modes")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing nodes_modes")
+		}
+		return nil, err
+	}
+	leafWeights, ok, err := floatAttr("leaf_weights")
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("missing leaf_weights")
+		}
+		return nil, err
+	}
+	nodeMissingTrue, okMissing, err := intAttr("nodes_missing_value_tracks_true")
+	if err != nil {
+		return nil, err
+	}
+
+	nNodes := len(nodesTrueNode)
+	if nNodes == 0 {
+		return nil, fmt.Errorf("invalid ONNX TreeEnsemble: no nodes")
+	}
+	if len(nodesFalseNode) != nNodes || len(nodesTrueLeaf) != nNodes || len(nodesFalseLeaf) != nNodes ||
+		len(nodeFeatures) != nNodes || len(nodesSplits) != nNodes || len(nodesModes) != nNodes ||
+		(okMissing && len(nodeMissingTrue) != nNodes) {
+		return nil, fmt.Errorf("invalid ONNX TreeEnsemble: node attribute arrays have inconsistent lengths (nodes_truenodeids=%d, nodes_falsenodeids=%d, nodes_trueleafs=%d, nodes_falseleafs=%d, nodes_featureids=%d, nodes_splits=%d, nodes_modes=%d, nodes_missing_value_tracks_true=%d present=%v)",
+			len(nodesTrueNode), len(nodesFalseNode), len(nodesTrueLeaf), len(nodesFalseLeaf), len(nodeFeatures), len(nodesSplits), len(nodesModes), len(nodeMissingTrue), okMissing)
+	}
+	if !okMissing {
+		nodeMissingTrue = make([]int64, nNodes)
+	}
+	nLeaves := len(leafWeights)
+	if nLeaves == 0 || len(leafTargets) != nLeaves {
+		return nil, fmt.Errorf("invalid ONNX TreeEnsemble: leaf_weights/leaf_targetids length mismatch")
+	}
+	for i := 0; i < nNodes; i++ {
+		if nodesTrueLeaf[i] != 0 && nodesTrueLeaf[i] != 1 || nodesFalseLeaf[i] != 0 && nodesFalseLeaf[i] != 1 {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble: node %d leaf flag is not 0/1", i)
+		}
+		if nodesModes[i] < 0 || nodesModes[i] > 6 {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble: node %d mode %d", i, nodesModes[i])
+		}
+	}
+
+	nTargets := 0
+	if v, ok := onnxAttrIntScalar(attrs, "n_targets"); ok {
+		if v <= 0 {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble n_targets=%d", v)
+		}
+		nTargets = int(v)
+	}
+	maxTargetID := int64(-1)
+	for _, tid := range leafTargets {
+		if tid < 0 {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble leaf target id %d", tid)
+		}
+		if tid > maxTargetID {
+			maxTargetID = tid
+		}
+	}
+	if nTargets == 0 {
+		nTargets = int(maxTargetID) + 1
+	}
+	if nTargets <= 0 || int(maxTargetID) >= nTargets {
+		return nil, fmt.Errorf("invalid ONNX TreeEnsemble target layout: n_targets=%d max_target_id=%d", nTargets, maxTargetID)
+	}
+
+	aggregateCode, okAgg := onnxAttrIntScalar(attrs, "aggregate_function")
+	if !okAgg {
+		aggregateCode = 1 // SUM
+	}
+	var aggregate string
+	switch aggregateCode {
+	case 0:
+		aggregate = "AVERAGE"
+	case 1:
+		aggregate = "SUM"
+	case 2, 3:
+		return nil, fmt.Errorf("unsupported ONNX aggregate_function code %d (MIN/MAX are not supported)", aggregateCode)
+	default:
+		return nil, fmt.Errorf("invalid ONNX aggregate_function code %d", aggregateCode)
+	}
+	postCode, okPost := onnxAttrIntScalar(attrs, "post_transform")
+	if !okPost {
+		postCode = 0 // NONE
+	}
+	var postTransform string
+	switch postCode {
+	case 0:
+		postTransform = "NONE"
+	case 1:
+		// ONNX Runtime maps post_transform as 1=LOGISTIC, 2=SOFTMAX (the
+		// order used by its POST_EVAL_TRANSFORM enum).
+		postTransform = "LOGISTIC"
+	case 2:
+		postTransform = "SOFTMAX"
+	case 3:
+		postTransform = "SOFTMAX_ZERO"
+	case 4:
+		postTransform = "PROBIT"
+	default:
+		return nil, fmt.Errorf("invalid ONNX post_transform code %d", postCode)
+	}
+	objective, err := onnxObjective(postTransform, false, nTargets)
+	if err != nil {
+		return nil, err
+	}
+
+	membershipValues, okMembership, err := floatAttr("membership_values")
+	if err != nil {
+		return nil, err
+	}
+	var membershipSets [][]float32
+	if okMembership {
+		var current []float32
+		for _, v := range membershipValues {
+			if math.IsNaN(float64(v)) {
+				membershipSets = append(membershipSets, current)
+				current = nil
+				continue
+			}
+			current = append(current, v)
+		}
+		if len(current) > 0 {
+			membershipSets = append(membershipSets, current)
+		}
+		for i := range membershipSets {
+			vals := membershipSets[i]
+			sort.Slice(vals, func(a, b int) bool { return vals[a] < vals[b] })
+		}
+	}
+	memberSetsByNode := make(map[int][]float32)
+	{
+		setIdx := 0
+		for i, mode := range nodesModes {
+			if mode != 6 {
+				continue
+			}
+			if setIdx >= len(membershipSets) {
+				return nil, fmt.Errorf("invalid ONNX TreeEnsemble: missing membership_values set for BRANCH_MEMBER node %d", i)
+			}
+			memberSetsByNode[i] = membershipSets[setIdx]
+			setIdx++
+		}
+		if setIdx != len(membershipSets) {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble: membership_values has %d sets, but %d BRANCH_MEMBER nodes", len(membershipSets), setIdx)
+		}
+	}
+
+	numFeature, err := onnxInputFeatureCount(node, graph, nodeFeatures, "TreeEnsemble")
+	if err != nil {
+		return nil, err
+	}
+
+	isLeaf := func(i int) bool {
+		return nodesTrueLeaf[i] != 0 && nodesFalseLeaf[i] != 0 && nodesTrueNode[i] == nodesFalseNode[i]
+	}
+
+	trees := make([]*Tree, 0, len(treeRoots))
+	treeInfo := make([]int32, 0, len(treeRoots))
+	for ti, root64 := range treeRoots {
+		if root64 < 0 || int(root64) >= nNodes {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble tree %d: root %d out of range", ti, root64)
+		}
+		root := int(root64)
+		// Collect reachable nodes/leaves and target set for this tree.
+		state := make(map[int]uint8)
+		reachable := make(map[int]bool)
+		targetSet := make(map[int64]bool)
+		var collect func(int) error
+		collect = func(gi int) error {
+			if gi < 0 || gi >= nNodes {
+				return fmt.Errorf("node %d out of range", gi)
+			}
+			if state[gi] == 1 {
+				return fmt.Errorf("cycle at node %d", gi)
+			}
+			if state[gi] == 2 {
+				return nil
+			}
+			state[gi] = 1
+			reachable[gi] = true
+			if isLeaf(gi) {
+				leafID := nodesTrueNode[gi]
+				if leafID < 0 || int(leafID) >= nLeaves {
+					return fmt.Errorf("leaf id %d out of range", leafID)
+				}
+				targetSet[leafTargets[leafID]] = true
+				state[gi] = 2
+				return nil
+			}
+			if nodesTrueLeaf[gi] == 0 {
+				if err := collect(int(nodesTrueNode[gi])); err != nil {
+					return err
+				}
+			} else {
+				leafID := nodesTrueNode[gi]
+				if leafID < 0 || int(leafID) >= nLeaves {
+					return fmt.Errorf("leaf id %d out of range", leafID)
+				}
+				targetSet[leafTargets[leafID]] = true
+			}
+			if nodesFalseLeaf[gi] == 0 {
+				if err := collect(int(nodesFalseNode[gi])); err != nil {
+					return err
+				}
+			} else {
+				leafID := nodesFalseNode[gi]
+				if leafID < 0 || int(leafID) >= nLeaves {
+					return fmt.Errorf("leaf id %d out of range", leafID)
+				}
+				targetSet[leafTargets[leafID]] = true
+			}
+			state[gi] = 2
+			return nil
+		}
+		if err := collect(root); err != nil {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble tree %d: %w", ti, err)
+		}
+		vectorSize := 1
+		if len(targetSet) > 1 {
+			vectorSize = nTargets
+		}
+
+		tree := &Tree{}
+		denseOf := make(map[int]int)
+		leafDense := make(map[int]int)
+		buildState := make(map[int]uint8)
+		appendNode := func() int {
+			idx := len(tree.Left)
+			tree.Left = append(tree.Left, 0)
+			tree.Right = append(tree.Right, 0)
+			tree.SplitIndex = append(tree.SplitIndex, 0)
+			tree.Value = append(tree.Value, 0)
+			tree.DefaultLeft = append(tree.DefaultLeft, false)
+			tree.CatStart = append(tree.CatStart, int32(len(tree.Categories)))
+			tree.CatEnd = append(tree.CatEnd, int32(len(tree.Categories)))
+			if tree.SplitOp != nil {
+				tree.SplitOp = append(tree.SplitOp, 0)
+			}
+			if tree.SplitType != nil {
+				tree.SplitType = append(tree.SplitType, 0)
+			}
+			if tree.MemberStart != nil {
+				tree.MemberStart = append(tree.MemberStart, int32(len(tree.MemberValues)))
+				tree.MemberEnd = append(tree.MemberEnd, int32(len(tree.MemberValues)))
+			}
+			if vectorSize > 1 {
+				for k := 0; k < vectorSize; k++ {
+					tree.LeafValues = append(tree.LeafValues, 0)
+				}
+			}
+			return idx
+		}
+		addLeaf := func(leafID int64) (int, error) {
+			if leafID < 0 || int(leafID) >= nLeaves {
+				return 0, fmt.Errorf("leaf id %d out of range", leafID)
+			}
+			if d, ok := leafDense[int(leafID)]; ok {
+				return d, nil
+			}
+			d := appendNode()
+			tree.Left[d] = -1
+			tree.Right[d] = -1
+			w := leafWeights[leafID]
+			target := int(leafTargets[leafID])
+			if vectorSize > 1 {
+				if target < 0 || target >= vectorSize {
+					return 0, fmt.Errorf("leaf target %d out of range", target)
+				}
+				tree.LeafVectorSize = vectorSize
+				tree.LeafValues[d*vectorSize+target] = w
+			} else {
+				tree.Value[d] = w
+			}
+			leafDense[int(leafID)] = d
+			return d, nil
+		}
+		var buildNode func(int) (int, error)
+		buildNode = func(gi int) (int, error) {
+			if gi < 0 || gi >= nNodes {
+				return 0, fmt.Errorf("node %d out of range", gi)
+			}
+			if buildState[gi] == 1 {
+				return 0, fmt.Errorf("cycle at node %d", gi)
+			}
+			if d, ok := denseOf[gi]; ok {
+				return d, nil
+			}
+			if isLeaf(gi) {
+				leafID := nodesTrueNode[gi]
+				d, err := addLeaf(leafID)
+				if err != nil {
+					return 0, err
+				}
+				denseOf[gi] = d
+				return d, nil
+			}
+			buildState[gi] = 1
+			d := appendNode()
+			denseOf[gi] = d
+			resolveChild := func(leafFlag, id int64) (int, error) {
+				if leafFlag != 0 {
+					return addLeaf(id)
+				}
+				return buildNode(int(id))
+			}
+			trueChild, err := resolveChild(nodesTrueLeaf[gi], nodesTrueNode[gi])
+			if err != nil {
+				return 0, err
+			}
+			falseChild, err := resolveChild(nodesFalseLeaf[gi], nodesFalseNode[gi])
+			if err != nil {
+				return 0, err
+			}
+			fid := nodeFeatures[gi]
+			if fid < 0 || int(fid) >= numFeature {
+				return 0, fmt.Errorf("node feature id %d out of range", fid)
+			}
+			tree.SplitIndex[d] = uint32(fid)
+			mode := nodesModes[gi]
+			if mode == 6 { // BRANCH_MEMBER
+				set := memberSetsByNode[gi]
+				if tree.SplitType == nil {
+					tree.SplitType = make([]uint8, len(tree.Left))
+				}
+				if tree.MemberStart == nil {
+					tree.MemberStart = make([]int32, len(tree.Left))
+					tree.MemberEnd = make([]int32, len(tree.Left))
+				}
+				base := int32(len(tree.MemberValues))
+				tree.MemberValues = append(tree.MemberValues, set...)
+				tree.MemberStart[d] = base
+				tree.MemberEnd[d] = int32(len(tree.MemberValues))
+				tree.SplitType[d] = 2
+				// Tree.routeLeft returns true when not a member, so map ONNX
+				// false branch to Left and true (member) branch to Right.
+				tree.Left[d] = int32(falseChild)
+				tree.Right[d] = int32(trueChild)
+				tree.DefaultLeft[d] = nodeMissingTrue[gi] == 0
+			} else {
+				op := uint8(splitOpLT)
+				switch mode {
+				case 0:
+					op = splitOpLE
+				case 1:
+					op = splitOpLT
+				case 2:
+					op = splitOpGE
+				case 3:
+					op = splitOpGT
+				case 4:
+					op = splitOpEQ
+				case 5:
+					op = splitOpNE
+				default:
+					return 0, fmt.Errorf("unsupported ONNX TreeEnsemble node mode %d (tree %d node %d)", mode, ti, gi)
+				}
+				tree.Left[d] = int32(trueChild)
+				tree.Right[d] = int32(falseChild)
+				tree.Value[d] = nodesSplits[gi]
+				tree.DefaultLeft[d] = nodeMissingTrue[gi] != 0
+				if op != splitOpLT {
+					if tree.SplitOp == nil {
+						tree.SplitOp = make([]uint8, len(tree.Left))
+					}
+					tree.SplitOp[d] = op
+				}
+			}
+			buildState[gi] = 2
+			return d, nil
+		}
+		if _, err := buildNode(root); err != nil {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble tree %d: %w", ti, err)
+		}
+		if err := validateTreeGraph(tree); err != nil {
+			return nil, fmt.Errorf("invalid ONNX TreeEnsemble tree %d: %w", ti, err)
+		}
+		var targetID int64
+		for t := range targetSet {
+			targetID = t
+		}
+		if vectorSize > 1 {
+			tree.LeafVectorSize = vectorSize
+			treeInfo = append(treeInfo, 0)
+		} else {
+			treeInfo = append(treeInfo, int32(targetID))
+		}
+		trees = append(trees, tree)
+	}
+
+	if len(trees) == 0 {
+		return nil, fmt.Errorf("invalid ONNX TreeEnsemble: no trees")
+	}
+
+	var weightDrop []float32
+	if aggregate == "AVERAGE" {
+		weightDrop = make([]float32, len(trees))
+		w := float32(1.0 / float64(len(trees)))
+		for i := range weightDrop {
+			weightDrop[i] = w
+		}
+	}
+	allVector := true
+	anyVector := false
+	for _, t := range trees {
+		if t.isVectorLeaf() {
+			anyVector = true
+		} else {
+			allVector = false
+		}
+	}
+	var indptr []int32
+	switch {
+	case allVector || nTargets == 1:
+		indptr = make([]int32, len(trees)+1)
+		for i := range trees {
+			indptr[i] = int32(i)
+		}
+		indptr[len(trees)] = int32(len(trees))
+	case !anyVector && len(trees)%nTargets == 0:
+		cyclic := true
+		for i, g := range treeInfo {
+			if int(g) != i%nTargets {
+				cyclic = false
+				break
+			}
+		}
+		if cyclic {
+			layers := len(trees) / nTargets
+			indptr = make([]int32, layers+1)
+			for i := 1; i <= layers; i++ {
+				indptr[i] = int32(i * nTargets)
+			}
+		}
+	}
+	if indptr == nil {
+		indptr = []int32{0, int32(len(trees))}
+	}
+
+	m := &Model{
+		Version:         [3]int{3, 0, 0},
+		numFeatures:     numFeature,
+		numClasses:      0,
+		numTargets:      nTargets,
+		outputGroups:    nTargets,
+		Objective:       objective,
+		BoosterName:     "gbtree",
+		Trees:           trees,
+		TreeInfo:        treeInfo,
+		IterationIndptr: indptr,
+		NumParallelTree: 1,
+		WeightDrop:      weightDrop,
+		BaseScore:       make([]float32, nTargets),
+		Attributes: map[string]string{
+			"onnx_post_transform":     postTransform,
+			"onnx_aggregate_function": aggregate,
+			"onnx_op":                 opType,
+		},
+		bestIteration: -1,
 	}
 	return m, nil
 }
