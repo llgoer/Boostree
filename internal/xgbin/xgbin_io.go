@@ -3,6 +3,17 @@ package xgbin
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
+)
+
+// Hard limits for untrusted binary models to avoid panics and excessive
+// allocations on malformed input.
+const (
+	maxBinaryStringLen  uint64 = 16 * 1024 * 1024 // 16 MiB
+	maxBinarySliceElems uint64 = 64 * 1024 * 1024 // 64M elements
+	maxBinaryNumTrees   int32  = 1_000_000
+	maxBinaryTreeNodes  int32  = 10_000_000
+	binaryReadChunk            = 4096
 )
 
 // Most data structures from this packages are mirrors from original XGBoost
@@ -121,9 +132,10 @@ type GBLinearModelParam struct {
 type TreeModel struct {
 	Nodes []Node
 	Stats []RTreeNodeStat
-	// // leaf vector, that is used to store additional information
-	// LeafVector []float32
-	Param TreeParam
+	// OutputDim and LeafWeights capture a vector-leaf payload when it is present.
+	OutputDim   int
+	LeafWeights []float64
+	Param       TreeParam
 }
 
 // GBTreeModel contains all input data related to gbtree model. Used just as a
@@ -173,6 +185,9 @@ func ReadString(reader *bufio.Reader) (string, error) {
 	if size == 0 {
 		return "", nil
 	}
+	if size > maxBinaryStringLen {
+		return "", fmt.Errorf("xgbin: string length %d exceeds limit %d", size, maxBinaryStringLen)
+	}
 	bytes := make([]byte, size)
 	err = binary.Read(reader, binary.LittleEndian, &bytes)
 	if err != nil {
@@ -192,10 +207,24 @@ func ReadFloat32Slice(reader *bufio.Reader) ([]float32, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	vec := make([]float32, size)
-	err = binary.Read(reader, binary.LittleEndian, &vec)
-	if err != nil {
-		return nil, err
+	if size > maxBinarySliceElems {
+		return nil, fmt.Errorf("xgbin: float32 slice length %d exceeds limit %d", size, maxBinarySliceElems)
+	}
+	// Read in bounded chunks so a huge declared length cannot trigger a huge
+	// upfront allocation before EOF is discovered.
+	vec := make([]float32, 0, minUint64(size, binaryReadChunk))
+	var tmp [binaryReadChunk]float32
+	rem := size
+	for rem > 0 {
+		step := rem
+		if step > binaryReadChunk {
+			step = binaryReadChunk
+		}
+		if err := binary.Read(reader, binary.LittleEndian, tmp[:step]); err != nil {
+			return nil, err
+		}
+		vec = append(vec, tmp[:step]...)
+		rem -= step
 	}
 	return vec, nil
 }
@@ -211,12 +240,31 @@ func ReadInt32Slice(reader *bufio.Reader) ([]int32, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	vec := make([]int32, size)
-	err = binary.Read(reader, binary.LittleEndian, &vec)
-	if err != nil {
-		return nil, err
+	if size > maxBinarySliceElems {
+		return nil, fmt.Errorf("xgbin: int32 slice length %d exceeds limit %d", size, maxBinarySliceElems)
+	}
+	vec := make([]int32, 0, minUint64(size, binaryReadChunk))
+	var tmp [binaryReadChunk]int32
+	rem := size
+	for rem > 0 {
+		step := rem
+		if step > binaryReadChunk {
+			step = binaryReadChunk
+		}
+		if err := binary.Read(reader, binary.LittleEndian, tmp[:step]); err != nil {
+			return nil, err
+		}
+		vec = append(vec, tmp[:step]...)
+		rem -= step
 	}
 	return vec, nil
+}
+
+func minUint64(a, b uint64) int {
+	if a < b {
+		return int(a)
+	}
+	return int(b)
 }
 
 // ReadModelHeader reads header info from binary model file
@@ -248,6 +296,9 @@ func ReadGBTreeModel(reader *bufio.Reader) (*GBTreeModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	if gBTreeModel.Param.NumTrees < 0 || gBTreeModel.Param.NumTrees > maxBinaryNumTrees {
+		return nil, fmt.Errorf("xgbin: invalid num_trees %d", gBTreeModel.Param.NumTrees)
+	}
 
 	for i := int32(0); i < gBTreeModel.Param.NumTrees; i++ {
 		tree, err := ReadTreeModel(reader)
@@ -276,8 +327,15 @@ func ReadTreeModel(reader *bufio.Reader) (*TreeModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	treeModel.Nodes = make([]Node, 0, treeModel.Param.NumNodes)
-	treeModel.Stats = make([]RTreeNodeStat, 0, treeModel.Param.NumNodes)
+	if treeModel.Param.NumNodes <= 0 || treeModel.Param.NumNodes > maxBinaryTreeNodes {
+		return nil, fmt.Errorf("xgbin: invalid num_nodes %d", treeModel.Param.NumNodes)
+	}
+	capNodes := int(treeModel.Param.NumNodes)
+	if capNodes > binaryReadChunk {
+		capNodes = binaryReadChunk
+	}
+	treeModel.Nodes = make([]Node, 0, capNodes)
+	treeModel.Stats = make([]RTreeNodeStat, 0, capNodes)
 	for i := int32(0); i < treeModel.Param.NumNodes; i++ {
 		node := Node{}
 		err := ReadStruct(reader, &node)
@@ -297,9 +355,16 @@ func ReadTreeModel(reader *bufio.Reader) (*TreeModel, error) {
 	if treeModel.Param.SizeLeafVector > 0 {
 		// leaf vector, that is used to store additional information
 		// std::vector<bst_float> leaf_vector_;
-		_, err := ReadFloat32Slice(reader)
+		lv, err := ReadFloat32Slice(reader)
 		if err != nil {
 			return nil, err
+		}
+		if treeModel.Param.SizeLeafVector > 1 && len(lv) > 0 {
+			treeModel.OutputDim = int(treeModel.Param.SizeLeafVector)
+			treeModel.LeafWeights = make([]float64, len(lv))
+			for i, v := range lv {
+				treeModel.LeafWeights[i] = float64(v)
+			}
 		}
 	}
 	return treeModel, nil

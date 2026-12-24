@@ -161,12 +161,22 @@
 
 ## 7. 接入工具
 
-- `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`
-  - 输出支持的格式、booster、objective、特征数、类别数、目标数、树数、迭代数、`best_iteration`、输出组数、attributes、feature names/types，并判断当前版本是否支持该模型。
+- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`
+  - 输出支持的格式、支持等级、booster、objective、特征数、类别数、目标数、树数、迭代数、`best_iteration`、输出组数、attributes、feature names/types、base score、树深度/节点/叶子统计，并判断当前版本是否支持该模型。
+- `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`
+  - 带标签稠密 CSV/TSV（默认最后一列为标签，可用 `-label-col` 指定列名/序号），输出各模型指标与相对 baseline 的配对 Bootstrap 均值差、95% CI、胜率与 p 值。
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`
   - 读取 dense TSV/CSV 或 libsvm 输入，与 onnxruntime/Python 导出的参考输出比较，输出 `max_abs_diff`、mismatch 数量，并在超差时返回非零退出码。
   - `-raw` 比较 raw margin；默认比较 transformed 输出。
   - libsvm 默认 1-based 列号，0-based 文件传 `-libsvm-zero-based`。
+
+## 7.1 导出、量化与错误契约
+
+- `xgb.Load*` 失败返回 `*xgb.LoadError`：包含 `Path`、`Format`、`Level`（`stable`/`experimental`/`placeholder`/`unsupported`）、`Op`、`Msg` 与 `Hint`；`xgb.SupportTable()` 列出格式支持等级。
+- `Model.ExportXGBoostJSON[File]` 输出 XGBoost 3.x JSON（BFS 节点布局、浮点数组保留小数形式、DART `weight_drop`、类别分裂与 `base_score` 逆变换）；拒绝 vector-leaf、`split_type=2` 成员集合与 `<`/`<=` 之外的比较算子。
+- `Model.ExportONNX[File]` 输出 `TreeEnsembleRegressor` / `TreeEnsembleClassifier`；支持恒等、`binary:logitraw`、`binary:logistic`/`reg:logistic`、`multi:softprob`/`multi:softmax`（softmax 导出为概率分类器）；拒绝 gblinear、vector-leaf、类别/成员分裂与 nonlinear 目标。
+- `Model.QuantizeThresholds` 按特征对数值阈值做 int8 仿射量化（叶子不变，类别/EQ/NE 跳过）；用 `CheckQuantizedParity[WithGate]` 与 `StrictQuantizeGate()`/`DefaultQuantizeGate()` 验证精度影响。当前紧凑 arena 不会因该 API 降低内存占用。
+- `xgb.Reloadable` 提供原子热更新：`Reload`/`ReloadBytes` 失败时保留旧模型；预测方法均基于单次快照。
 
 ## 8. 迁移与发布说明
 

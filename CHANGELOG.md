@@ -28,9 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `ValidateFeatureCount` helper for early feature-count checks.
   - `LoadOptions.IgnoreBestIteration` to force all iterations by default when comparing native models against ONNX exports.
   - `rows=1` single-threaded and parallel `-benchmem` benchmarks.
-- Command-line tools: `cmd/xgb-inspect` and `cmd/verify`.
+- Deployment, export, diagnostics and tooling:
+  - actionable `xgb.LoadError` with format, support level and `hint:` line, plus `xgb.SupportTable()`; hardened legacy `xgbin` parsing with string/slice length limits, bounded chunk reads and tree/node count validation.
+  - `xgb.Reloadable` hot-reload holder (atomic snapshot swap, failed reload keeps the previous model, concurrent prediction safe).
+  - `Model.ExportXGBoostJSON[File]` (XGBoost 3.x JSON, BFS node layout, DART weights, base-score inverse conversion, categorical splits) and `Model.ExportONNX[File]` (TreeEnsembleRegressor / TreeEnsembleClassifier with logistic/softmax/identity objectives, ONNX Runtime verified).
+  - `Model.QuantizeThresholds` per-feature int8 affine threshold quantization plus `QuantizeGate` / `CheckQuantizedParity[WithGate]`; `Model.QuantizationInfo()`.
+  - profiling and introspection: `ProfileWalk`, `ProfileDense`, `TreeStats`, `DumpText`, `DumpDOT`, `FeatureImportanceNamed`, `ExpectedValue`.
+  - ONNX classifier loader accepts both class-id 0 and class-id 1 binary LOGISTIC layouts.
+- Command-line tools:
+  - `cmd/xgb-inspect`: `-json`, `-per-tree`, tree depth/node/leaf stats, base score, parallel/DART metadata and `-importance`.
+  - `cmd/compare`: labeled CSV/TSV evaluation for two or more models with `auc`/`logloss`/`rmse`/`mae`/`accuracy`/`mlogloss`/`brier`, paired bootstrap mean delta, 95% CI, win rate and p-value (`-json`).
 - Consolidated compatibility documentation in `docs/compatibility-matrix.md` with ONNX support and cross-format differences.
-- GitHub Actions CI (multiple Go versions, race, fuzz).
+- GitHub Actions CI expanded to Linux/Windows/macOS multi-Go matrix, race, scheduled deeper fuzzing and a WASM build + size gate.
 
 ### Documentation
 
@@ -39,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Native XGBoost vs ONNX differences for default iteration range, `base_score` and DART / `num_parallel_tree`.
 - DeepFM support, usage example, limitations and ONNX neural subset documented in `docs/deepfm-support-design.md`, README and compatibility matrix.
 - Removed stale `docs/xgboost` source-path reference from README compatibility notes.
+- Documented hot reload, export, quantization, diagnostics, `cmd/compare` and the new error/support model in README.
 
 ## v20261224
 

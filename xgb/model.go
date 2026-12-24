@@ -112,6 +112,10 @@ type Model struct {
 	bestIteration int  // -1 when absent
 	ignoreBest    bool // LoadOptions.IgnoreBestIteration
 
+	// quant holds threshold-quantization metadata when produced by
+	// QuantizeThresholds.
+	quant *QuantInfo
+
 	// Lazy compact prediction layout (see compact.go).
 	compactOnce sync.Once
 	compact     *compactForest
@@ -271,11 +275,11 @@ func Load(path string) (*Model, error) {
 func LoadWithOptions(path string, opts LoadOptions) (*Model, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, wrapReadError(path, err)
 	}
 	m, err := LoadBytesWithOptions(data, opts)
 	if err != nil {
-		return nil, fmt.Errorf("load xgb model %q: %w", path, err)
+		return nil, withLoadErrorPath(path, err)
 	}
 	return m, nil
 }
@@ -299,18 +303,18 @@ func LoadBytesWithOptions(data []byte, opts LoadOptions) (*Model, error) {
 		// model twice.
 		m, err := parseONNXModel(data)
 		if err != nil {
-			return nil, fmt.Errorf("load xgboost ONNX model: %w (if this is a legacy XGBoost binary or another format, see compatibility notes)", err)
+			return nil, wrapLoadError("", FormatONNX, "load", fmt.Errorf("load xgboost ONNX model: %w", err))
 		}
 		applyLoadOptions(m, opts)
 		return m, nil
 	}
 	format, err := DetectFormat(data)
 	if err != nil {
-		return nil, err
+		return nil, wrapLoadError("", FormatAuto, "detect", err)
 	}
 	m, err := decodeModelBytes(data, format, opts)
 	if err != nil {
-		return nil, err
+		return nil, wrapLoadError("", format, "load", err)
 	}
 	applyLoadOptions(m, opts)
 	return m, nil
@@ -334,14 +338,14 @@ func LoadReader(r io.Reader, format Format) (*Model, error) {
 func LoadReaderWithOptions(r io.Reader, format Format, opts LoadOptions) (*Model, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, err
+		return nil, wrapReadError("", err)
 	}
 	if format == FormatAuto {
 		return LoadBytesWithOptions(data, opts)
 	}
 	m, err := decodeModelBytes(data, format, opts)
 	if err != nil {
-		return nil, err
+		return nil, wrapLoadError("", format, "load", err)
 	}
 	applyLoadOptions(m, opts)
 	return m, nil

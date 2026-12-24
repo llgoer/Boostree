@@ -62,6 +62,13 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素运算、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Dropout`（推理态）、`Identity`/`Cast`/`Constant`
   - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
   - opset 17 导出模型与 ONNX Runtime 数值对齐（容差 `1e-4`）；提供可选 `ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper
+- 部署、导出、诊断与工具：
+  - 可操作的 `xgb.LoadError`（格式、支持等级、`hint:` 提示）与 `xgb.SupportTable()`；旧版 `xgbin` 解析增加字符串/切片/树/节点上限硬保护
+  - `xgb.Reloadable` 热更新（原子快照切换、失败保留旧模型、并发安全）
+  - `Model.ExportXGBoostJSON[File]` 与 `Model.ExportONNX[File]`（标量数值树，含 DART 权重与 base_score 逆变换）
+  - `Model.QuantizeThresholds`（按特征 int8 仿射量化阈值，叶子不变）与 `CheckQuantizedParity[WithGate]` parity 门禁
+  - profiling（`ProfileWalk`、`ProfileDense`）、结构统计（`TreeStats`）、文本/DOT dump（`DumpText`、`DumpDOT`）、`FeatureImportanceNamed` 与 `ExpectedValue`
+  - `cmd/compare` 带配对 Bootstrap 的带标签评测；`cmd/xgb-inspect` 支持 JSON 输出、树统计与特征重要性
 - 旧版 XGBoost 二进制模型：
   - 支持 `gbtree`、`gblinear`、`dart`
   - 支持多分类及缺失值（`NaN`）
@@ -267,6 +274,57 @@ func main() {
 
 单输入导出（`input_features` float32 `[batch, fields+numerics]`）只需传入一个 `Float32Tensor`。`Predict` 用于批量推理（支持 `PredictOptions.Workers`），`PredictOne` 为单行入口。未知类别值以 `-1` 传入并在模型内 clamp；模型内数值标准化/PCA 与先验 logit 偏移与训练/导出脚本（`testscripts/deepfm_train_export.py`）一致。
 
+### 热更新、导出、量化与诊断
+
+```go
+// 热更新：预测始终读取单个不可变快照；加载失败保留旧模型。
+rm, err := xgb.NewReloadable("model.json", xgb.LoadOptions{})
+if err != nil {
+	panic(err)
+}
+if err := rm.Reload("model-v2.json"); err != nil {
+	// 继续使用旧模型
+}
+out := make([]float32, rm.TransformedOutputGroups())
+_ = rm.PredictOne(input, out, xgb.PredictOptions{})
+
+// 导出：XGBoost 3.x JSON 或 ONNX 树集成（标量数值树）。
+if err := model.ExportXGBoostJSONFile("model.out.json"); err != nil {
+	panic(err)
+}
+if err := model.ExportONNXFile("model.onnx"); err != nil {
+	panic(err)
+}
+
+// 阈值量化 + parity 门禁（叶子不变；类别/EQ/NE 节点跳过）。
+qm, err := model.QuantizeThresholds(127)
+if err == nil {
+	gate := xgb.StrictQuantizeGate()
+	res, _ := xgb.CheckQuantizedParityWithGate(model, qm, input, rows, cols, xgb.PredictOptions{}, gate)
+	if !res.Pass(gate) {
+		// 拒绝量化模型
+	}
+}
+
+// profiling 与调试。
+prof, _ := model.ProfileDense(input, rows, cols, out, xgb.PredictOptions{})
+ws, _ := model.ProfileWalk(input, xgb.PredictOptions{})
+fmt.Println(prof.AvgStepsPerTree, ws.Steps)
+fmt.Print(model.DumpText())
+dot := model.DumpDOT()
+ev, _ := model.ExpectedValue() // 需要 LoadOptions{KeepStats: true}
+```
+
+`xgb.Load*` 失败返回 `*xgb.LoadError`（可用 `errors.As` 取出），包含 `Format`、`Level`、`Op`、`Path` 与可操作的 `Hint`；`xgb.SupportTable()` 列出格式支持等级。`model.TreeStats()` 提供 `cmd/xgb-inspect` 使用的树深度/节点/叶子统计。
+
+带标签的模型对比（配对 Bootstrap）：
+
+```sh
+go run ./cmd/compare -models base.json,candidate.json -data eval.csv -metric logloss -bootstrap 200
+```
+
+`cmd/compare` 接受稠密 CSV/TSV（数值特征 + 数值标签列，默认最后一列，可用 `-label-col` 覆盖），输出指标值以及 Bootstrap 均值差、95% CI、胜率与 p 值（`-json` 输出机器可读结果）。
+
 ## 文档
 
 文档托管在 godoc（[链接](https://godoc.org/github.com/llgoer/boostree)）。更多示例位于 [ensemble_test.go](ensemble_test.go)、`xgb/model_test.go` 与 `deepfm/deepfm_test.go`。
@@ -277,7 +335,8 @@ DeepFM 测试脚本（不依赖原项目配置或外部服务）：
 - `python deepfm/testdata/gen_fixtures.py`：重新生成 Go 测试 fixture 与黄金输出。
 
 命令行工具：
-- `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、输出组数与支持状态。
+- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、树深度/节点/叶子统计、特征重要性与支持状态。
+- `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`：带标签评测与配对 Bootstrap 对比。
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`：与 ONNX Runtime / Python 参考结果比对预测。
 
 ## 兼容性
@@ -331,3 +390,7 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - CSR 输入要求 `indptr` 从 0 开始、单调不减，且 `indptr[rows] == len(values)`；重复列以首次出现为准。
 - scikit-learn 模型要求类别特征为数值（字符串/对象类别会被拒绝）；自定义 `init_` 预测器、自定义 loss、Pipeline 以及任意 Python 预处理器不支持，会返回明确错误。类别推理使用 pickle 中的 `OrdinalEncoder` 类别表。
 - DeepFM 推理支持图内算子限定在文档所列子集（已验证 opset 17）的 ONNX 模型：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Identity`/`Cast`/`Constant`。模型必须恰好有一个 float32 输出。训练态 `BatchNormalization`/`Dropout`、控制流、自定义 domain、external data 以及 `Where`/`Min`/`Max`/`Split`/`GatherElements` 会被拒绝并报出具体节点名。`.pt` checkpoint 不能直接加载，需先导出 ONNX。Platt 参数不在 ONNX 图内，需通过 `deepfm.ApplyPlatt` 后处理。
+- `xgb.LoadError` 与支持等级作用于 `xgb` 包（根包对现代 JSON/UBJSON/ONNX 路径透传 `*xgb.LoadError`；旧版二进制错误仍为普通 error）。
+- 导出边界：`ExportONNX` 支持恒等/`binary:logitraw`、logistic（`binary:logistic` / `reg:logistic`）与 softmax 目标的标量数值树；拒绝 gblinear、vector-leaf、类别/成员分裂以及 exponential、hinge、squaredlog1p、quantile/expectile 等非线性目标。`ExportXGBoostJSON` 拒绝 vector-leaf、`split_type=2` 成员集合以及 `<`/`<=` 之外的比较算子（`<=` 阈值会经 nextafter 改写为严格 `<`）。
+- 阈值量化按特征把数值阈值舍入到 `levels+1` 个仿射级别并以反量化 float32 存储；叶子值不变，类别/EQ/NE 节点跳过。当前紧凑 arena 布局下该功能不会降低内存占用，请用 parity 门禁验证精度影响。
+- `cmd/compare` 当前支持单输出指标 `auc`/`logloss`/`rmse`/`mae`/`brier`、多分类 `mlogloss`/`accuracy` 以及二分类 `accuracy`；拒绝回归 `accuracy` 与多输出回归指标。

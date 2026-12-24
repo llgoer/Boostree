@@ -14,11 +14,11 @@ import (
 func LoadONNX(path string) (*Model, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, wrapReadError(path, err)
 	}
 	m, err := LoadONNXBytes(data)
 	if err != nil {
-		return nil, fmt.Errorf("load onnx model %q: %w", path, err)
+		return nil, withLoadErrorPath(path, err)
 	}
 	return m, nil
 }
@@ -28,7 +28,7 @@ func LoadONNX(path string) (*Model, error) {
 func LoadONNXBytes(data []byte) (*Model, error) {
 	m, err := parseONNXModel(data)
 	if err != nil {
-		return nil, err
+		return nil, wrapLoadError("", FormatONNX, "load", fmt.Errorf("load xgboost ONNX model: %w", err))
 	}
 	return m, nil
 }
@@ -1238,8 +1238,12 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 	sort.Slice(classIDsSorted, func(i, j int) bool { return classIDsSorted[i] < classIDsSorted[j] })
 	maxClassID := classIDsSorted[len(classIDsSorted)-1]
 
-	binary := len(classIDsSorted) == 1 && classIDsSorted[0] == 0 &&
+	binary := len(classIDsSorted) == 1 && (classIDsSorted[0] == 0 || classIDsSorted[0] == 1) &&
 		(classLabelCount == 2 || classLabelCount == 0)
+	binaryClassID := int64(0)
+	if binary {
+		binaryClassID = classIDsSorted[0]
+	}
 
 	outputGroups := int(maxClassID + 1)
 	if binary {
@@ -1269,7 +1273,11 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 			baseScore[i] = baseValues[0]
 		}
 	} else if binary {
-		baseScore[0] = baseValues[0]
+		idx := 0
+		if binaryClassID == 1 && len(baseValues) > 1 {
+			idx = 1
+		}
+		baseScore[0] = baseValues[idx]
 	} else if len(baseValues) == outputGroups {
 		copy(baseScore, baseValues)
 	} else {
@@ -1398,6 +1406,9 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 			}
 		}
 		if treeClassID < 0 {
+			treeClassID = 0
+		}
+		if binary {
 			treeClassID = 0
 		}
 

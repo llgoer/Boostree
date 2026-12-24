@@ -1,0 +1,25 @@
+name: fuzz
+
+# Scheduled deeper fuzzing of the model parsing/loading boundary.
+on:
+  schedule:
+    - cron: "0 3 * * 1" # weekly, Monday 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - name: JSON numeric slices
+        run: go test ./xgb -run '^$' -fuzz FuzzJSONNumericSlices -fuzztime 45s
+      - name: UBJSON parse
+        run: go test ./xgb -run '^$' -fuzz FuzzParseUBJ -fuzztime 45s
+      - name: ONNX parse
+        run: go test ./xgb -run '^$' -fuzz FuzzParseONNX -fuzztime 45s
+      - name: LoadBytes
+        run: go test ./xgb -run '^$' -fuzz FuzzLoadBytes -fuzztime 60s

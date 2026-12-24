@@ -9,8 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         go-version: ["1.21.x", "1.25.x"]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -39,3 +40,19 @@ jobs:
           go-version: "1.25.x"
           cache: true
       - run: go test ./xgb -run '^$' -fuzz FuzzParseONNX -fuzztime 10s
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - run: GOOS=js GOARCH=wasm go build ./...
+      - run: GOOS=js GOARCH=wasm go build -o xgb-inspect.wasm ./cmd/xgb-inspect
+      - name: wasm size gate (<= 16 MiB)
+        run: |
+          size=$(stat -c%s xgb-inspect.wasm)
+          echo "xgb-inspect.wasm size: $size bytes"
+          test "$size" -le $((16*1024*1024))

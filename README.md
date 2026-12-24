@@ -87,7 +87,14 @@ The repository provides three packages:
 - DeepFM ONNX neural inference (`deepfm` package):
   - pure-Go ONNX subset executor (no cgo or ONNX Runtime): `Gather`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`, elementwise ops, `Clip`, `ReduceSum`/`ReduceMean`, `MatMul`, `Gemm`, `BatchNormalization` (eval), `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`, `Dropout` (eval), `Identity`/`Cast`/`Constant`
   - supports two-input (`x_cat` int64 + `x_num` float32) and single-input (`input_features` float32) DeepFM exports, dynamic batch, in-graph numeric standardization / PCA, prior logit shift
-  - opset 17 exports are verified against ONNX Runtime within `1e-4`; optional `ApplyPlatt` / `ApplyPlattInPlace` helpers for post-ONNX calibration
+  - (opset 17) exports are verified against ONNX Runtime within `1e-4`; optional `ApplyPlatt` / `ApplyPlattInPlace` helpers for post-ONNX calibration
+- Deployment, export, diagnostics and tooling:
+  - actionable `xgb.LoadError` (format, support level, `hint:` line) and `xgb.SupportTable()`; hardened legacy `xgbin` parser with bounded string/slice/tree/node limits
+  - hot reload with `xgb.Reloadable` (atomic snapshot swap, failed reload keeps the previous model, concurrency-safe)
+  - `Model.ExportXGBoostJSON[File]` and `Model.ExportONNX[File]` for scalar numeric tree models (DART weights and base-score inverses included)
+  - `Model.QuantizeThresholds` (per-feature int8 affine thresholds, leaves unchanged) and `CheckQuantizedParity[WithGate]` parity gates
+  - profiling (`ProfileWalk`, `ProfileDense`), structure stats (`TreeStats`), text/DOT dumps (`DumpText`, `DumpDOT`), `FeatureImportanceNamed` and `ExpectedValue`
+  - `cmd/compare` labeled evaluation with paired bootstrap; `cmd/xgb-inspect` JSON output, tree stats and feature importance
 - Legacy XGBoost binary:
   - `gbtree`, `gblinear`, `dart`
   - multiclass and missing (`NaN`) values
@@ -322,6 +329,57 @@ func main() {
 
 Single-input exports (`input_features` float32 `[batch, fields+numerics]`) use a single `Float32Tensor` feed. `Predict` runs batch inference (with optional `PredictOptions.Workers`); `PredictOne` is the single-row path. Unknown categorical values are encoded as `-1` and clamped inside the model; in-graph numeric standardization/PCA and the prior logit shift match the training/export script (`testscripts/deepfm_train_export.py`).
 
+### Hot reload, export, quantization and diagnostics
+
+```go
+// Hot reload: predictions read one immutable snapshot; a failed reload keeps the old model.
+rm, err := xgb.NewReloadable("model.json", xgb.LoadOptions{})
+if err != nil {
+	panic(err)
+}
+if err := rm.Reload("model-v2.json"); err != nil {
+	// keep serving the previous model
+}
+out := make([]float32, rm.TransformedOutputGroups())
+_ = rm.PredictOne(input, out, xgb.PredictOptions{})
+
+// Export: XGBoost 3.x JSON or ONNX tree ensemble (scalar numeric trees).
+if err := model.ExportXGBoostJSONFile("model.out.json"); err != nil {
+	panic(err)
+}
+if err := model.ExportONNXFile("model.onnx"); err != nil {
+	panic(err)
+}
+
+// Threshold quantization + parity gate (leaves unchanged; categorical/EQ/NE skipped).
+qm, err := model.QuantizeThresholds(127)
+if err == nil {
+	gate := xgb.StrictQuantizeGate()
+	res, _ := xgb.CheckQuantizedParityWithGate(model, qm, input, rows, cols, xgb.PredictOptions{}, gate)
+	if !res.Pass(gate) {
+		// reject the quantized model
+	}
+}
+
+// Profiling and debugging.
+prof, _ := model.ProfileDense(input, rows, cols, out, xgb.PredictOptions{})
+ws, _ := model.ProfileWalk(input, xgb.PredictOptions{})
+fmt.Println(prof.AvgStepsPerTree, ws.Steps)
+fmt.Print(model.DumpText())
+dot := model.DumpDOT()
+ev, _ := model.ExpectedValue() // requires LoadOptions{KeepStats: true}
+```
+
+`xgb.Load*` failures return `*xgb.LoadError` (unwrap with `errors.As`) exposing `Format`, `Level`, `Op`, `Path` and an actionable `Hint`; `xgb.SupportTable()` lists format support levels. `model.TreeStats()` reports per-tree depth/node/leaf counts used by `cmd/xgb-inspect`.
+
+Labeled model comparison with paired bootstrap:
+
+```sh
+go run ./cmd/compare -models base.json,candidate.json -data eval.csv -metric logloss -bootstrap 200
+```
+
+`cmd/compare` expects a dense CSV/TSV with a numeric label column (last column by default; override with `-label-col`) and reports metric values plus bootstrap mean delta, 95% CI, win rate and p-value (`-json` for machine-readable output).
+
 ## Documentation
 
 Documentation is hosted on godoc ([link](https://godoc.org/github.com/llgoer/boostree)).
@@ -334,7 +392,8 @@ DeepFM test scripts (no project configuration or external services required):
 - `python deepfm/testdata/gen_fixtures.py`: regenerate the Go test fixtures and golden outputs.
 
 Command-line tools:
-- `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, output groups and support status.
+- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, tree depth/node/leaf stats, feature importance and support status.
+- `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`: labeled evaluation with paired bootstrap.
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`: compare predictions against ONNX Runtime / Python reference output.
 
 ## Compatibility
@@ -420,3 +479,7 @@ Single thread:
   `Split` / `GatherElements` are rejected with the concrete node name. `.pt`
   checkpoints are not loaded directly; export to ONNX first. Platt parameters
   are not embedded in the ONNX graph and must be applied via `deepfm.ApplyPlatt`.
+- `xgb.LoadError` and support levels apply to the `xgb` package (root loaders pass through `*xgb.LoadError` for modern JSON/UBJSON/ONNX models; legacy binary errors remain plain errors).
+- Export boundaries: `ExportONNX` supports scalar numeric trees for identity/`binary:logitraw`, logistic (`binary:logistic` / `reg:logistic`) and softmax objectives; gblinear, vector-leaf, categorical/membership splits and nonlinear objectives (exponential, hinge, squaredlog1p, quantile/expectile) are rejected. `ExportXGBoostJSON` rejects vector-leaf trees, `split_type=2` membership sets and comparison operators other than `<`/`<=` (and rewrites `<=` thresholds to strict `<` via nextafter).
+- Threshold quantization rounds numeric thresholds to `levels+1` affine levels per feature and stores dequantized float32 values; leaf values are untouched and categorical/EQ/NE nodes are skipped. In the current compact arena layout this does not reduce memory footprint, so use the parity gate to validate any accuracy tradeoff.
+- `cmd/compare` currently supports single-output metrics for `auc`/`logloss`/`rmse`/`mae`/`brier`, multiclass probabilities for `mlogloss`/`accuracy`, and binary `accuracy`; regression `accuracy` and multi-output regression metrics are rejected.

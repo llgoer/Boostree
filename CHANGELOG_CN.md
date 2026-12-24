@@ -27,9 +27,18 @@
   - 新增 `ValidateFeatureCount` 特征列数早校验 helper。
   - 新增 `LoadOptions.IgnoreBestIteration`，用于与 ONNX 影子对比时固定默认全迭代行为。
   - 新增 `rows=1` 单线程/并行 `-benchmem` benchmark。
-- 命令行工具：`cmd/xgb-inspect`（模型检查/支持状态）与 `cmd/verify`（与参考预测对比）。
+- 部署、导出、诊断与工具：
+  - 新增可操作的 `xgb.LoadError`（格式、支持等级、`hint:` 提示）与 `xgb.SupportTable()`；旧版 `xgbin` 解析增加字符串/切片长度上限、分块读取与树/节点数校验。
+  - 新增 `xgb.Reloadable` 热更新容器（原子快照切换、加载失败保留旧模型、并发预测安全）。
+  - 新增 `Model.ExportXGBoostJSON[File]`（XGBoost 3.x JSON、BFS 节点布局、DART 权重、base_score 逆变换、类别分裂）与 `Model.ExportONNX[File]`（TreeEnsembleRegressor / TreeEnsembleClassifier，支持 logistic/softmax/恒等目标，已用 ONNX Runtime 校验）。
+  - 新增 `Model.QuantizeThresholds` 按特征 int8 仿射阈值量化，以及 `QuantizeGate` / `CheckQuantizedParity[WithGate]` 与 `Model.QuantizationInfo()`。
+  - 新增 profiling 与内省：`ProfileWalk`、`ProfileDense`、`TreeStats`、`DumpText`、`DumpDOT`、`FeatureImportanceNamed`、`ExpectedValue`。
+  - ONNX 分类器加载同时兼容 class-id 0 与 class-id 1 的二分类 LOGISTIC 布局。
+- 命令行工具：
+  - `cmd/xgb-inspect`：支持 `-json`、`-per-tree`、树深度/节点/叶子统计、base score、并行/DART 元信息与 `-importance`。
+  - `cmd/compare`：带标签 CSV/TSV 多模型评测，支持 `auc`/`logloss`/`rmse`/`mae`/`accuracy`/`mlogloss`/`brier`，输出配对 Bootstrap 均值差、95% CI、胜率与 p 值（`-json`）。
 - 新增集中式兼容性文档 `docs/compatibility-matrix.md`，包含 ONNX 支持项与跨格式语义差异。
-- 新增 GitHub Actions CI（多 Go 版本、race、fuzz）。
+- 扩展 GitHub Actions CI：Linux/Windows/macOS 多 Go 版本矩阵、race、定时深度 fuzz 以及 WASM 构建与体积门禁。
 
 ### 文档
 - 更新 README 中现代 XGBoost 输出形状、缺失值哨兵转换示例、`LoadReader` 内存说明。
@@ -37,6 +46,7 @@
 - 补充原生 XGBoost 与 ONNX 在默认迭代范围、`base_score`、DART / `num_parallel_tree` 上的差异说明。
 - 更新 README 与兼容性矩阵中的 DeepFM 支持、使用示例、限制说明与神经 ONNX 子集说明。
 - 移除 README 兼容性说明中已不存在的 `docs/xgboost` 源码路径引用。
+- README 补充热更新、导出、量化、诊断、`cmd/compare` 以及新的错误/支持模型说明。
 
 ## v20261224
 
