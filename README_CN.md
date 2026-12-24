@@ -13,10 +13,11 @@
 
 Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理引擎。它使 Go 程序可以直接加载并运行主流框架训练出的模型，无需 C API 绑定或动态链接库。
 
-本仓库提供两套 API：
+本仓库提供三个包：
 
 - 根包 `boostree`：保留长期使用的统一 `Ensemble` API，支持 LightGBM、旧版 XGBoost 二进制模型、scikit-learn pickle 模型以及现代 XGBoost 模型。加载函数会自动识别 XGBoost JSON/UBJSON/ONNX 格式。
 - `xgb` 包：面向现代 XGBoost 模型的独立 `float32` 原生推理运行时，支持 XGBoost 1.6+/2.x/3.x 的 JSON、UBJSON 以及 `TreeEnsemble` / `TreeEnsembleClassifier` / `TreeEnsembleRegressor` ONNX 模型。
+- `deepfm` 包：纯 Go ONNX 子集执行器，用于运行 ONNX DeepFM（及类似 FM/MLP）神经图模型，无需 cgo 或 ONNX Runtime。
 
 **注意**：在 `1.0.0` 发布之前，API 仍可能调整。
 
@@ -57,6 +58,10 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 支持 `nodes_values`、`target_weights`、`class_weights` 与 `base_values` 的 `*_as_tensor` 属性变体
   - 支持无状态包装节点 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat`；`ZipMap` 包装时仍返回树输出的概率张量语义（不返回 ONNX map）；不支持的节点会报出具体 `op_type` 和节点名
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
+- DeepFM ONNX 神经图推理（`deepfm` 包）：
+  - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素运算、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Dropout`（推理态）、`Identity`/`Cast`/`Constant`
+  - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
+  - opset 17 导出模型与 ONNX Runtime 数值对齐（容差 `1e-4`）；提供可选 `ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper
 - 旧版 XGBoost 二进制模型：
   - 支持 `gbtree`、`gblinear`、`dart`
   - 支持多分类及缺失值（`NaN`）
@@ -226,9 +231,50 @@ if err != nil {
 
 对于由 XGBoost 二分类 logistic 模型转换得到的 ONNX `TreeEnsembleClassifier`，`model.Predict` 返回每行正类概率 `p1`，与常见 ONNX 推理结果中取 `[batch, 2]` 第二列的概率语义一致。`TreeEnsemble` 与 `TreeEnsembleRegressor` 返回每行 `n_targets` 个值；`aggregate_function` 支持 `SUM` / `AVERAGE`。`TreeEnsemble` 支持数值比较模式与 `BRANCH_MEMBER`（精确浮点集合成员判断）。支持 `*_as_tensor` 属性变体及 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点（`ZipMap` 仍返回概率张量视图）。加载时也可直接使用 `xgb.Load` 或 `boostree.XGEnsembleFromFile` 自动识别 `.onnx`。
 
+### DeepFM ONNX 推理
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/llgoer/boostree/deepfm"
+)
+
+func main() {
+	model, err := deepfm.Load("deepfm.onnx", deepfm.LoadOptions{})
+	if err != nil {
+		panic(err)
+	}
+
+	// 输入按 model.Inputs() 顺序传入；两输入布局为 x_cat(int64) + x_num(float32)。
+	// PredictOne 支持带 batch 的 [1, cols] 或不带 batch 的 [cols]。
+	feeds := []deepfm.Tensor{
+		deepfm.Int64Tensor([]int64{3, -1, 7}, 1, 3),
+		deepfm.Float32Tensor([]float32{0.1, -0.2, 0.3}, 1, 3),
+	}
+	out := make([]float32, 1)
+	if err := model.PredictOne(feeds, out, deepfm.PredictOptions{}); err != nil {
+		panic(err)
+	}
+
+	// 可选 Platt 校准（a、b 来自训练元信息，不包含在 ONNX 图内）。
+	prob := deepfm.ApplyPlatt(out, 0.8, -0.3)
+	fmt.Printf("prob: %f\n", prob[0])
+}
+```
+
+单输入导出（`input_features` float32 `[batch, fields+numerics]`）只需传入一个 `Float32Tensor`。`Predict` 用于批量推理（支持 `PredictOptions.Workers`），`PredictOne` 为单行入口。未知类别值以 `-1` 传入并在模型内 clamp；模型内数值标准化/PCA 与先验 logit 偏移与训练/导出脚本（`testscripts/deepfm_train_export.py`）一致。
+
 ## 文档
 
-文档托管在 godoc（[链接](https://godoc.org/github.com/llgoer/boostree)）。更多示例位于 [ensemble_test.go](ensemble_test.go) 和 `xgb/model_test.go`。
+文档托管在 godoc（[链接](https://godoc.org/github.com/llgoer/boostree)）。更多示例位于 [ensemble_test.go](ensemble_test.go)、`xgb/model_test.go` 与 `deepfm/deepfm_test.go`。
+
+DeepFM 测试脚本（不依赖原项目配置或外部服务）：
+- `python testscripts/deepfm_train_export.py`：在合成数据上训练小型 DeepFM，导出两输入/单输入 ONNX 并与 ONNX Runtime 校验。
+- `python testscripts/deepfm_smoke_test.py`：端到端比对 Go `deepfm` 包（批量、`PredictOne`、Platt）与 ONNX Runtime。
+- `python deepfm/testdata/gen_fixtures.py`：重新生成 Go 测试 fixture 与黄金输出。
 
 命令行工具：
 - `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、输出组数与支持状态。
@@ -239,7 +285,7 @@ if err != nil {
 旧版本兼容性结果记录在 [compatibility.md](compatibility.md)。完整支持矩阵、ONNX 支持项与跨格式语义差异见 [docs/compatibility-matrix.md](docs/compatibility-matrix.md)。
 API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 
-现代 XGBoost 语义与 `docs/xgboost` 下的 XGBoost 3.x 源码对齐，包括：`base_score` 的 margin 转换、数值分裂严格 `<`、缺失值路由、类别分裂决策、`iteration_indptr` 处理以及目标函数转换。
+现代 XGBoost 语义与 XGBoost 3.x 对齐，包括：`base_score` 的 margin 转换、数值分裂严格 `<`、缺失值路由、类别分裂决策、`iteration_indptr` 处理以及目标函数转换。
 
 **跨格式注意**：同一训练模型分别加载原生 JSON/UBJSON 与 ONNX 时，默认迭代范围可能不同（原生模型可能默认 `best_iteration+1`，ONNX 通常没有该属性而使用全部迭代）；`base_score` 在 XGBoost 1.x 与 2.x/3.x 中的存储口径、DART / `num_parallel_tree` 在 ONNX 中的表示也可能不同。做影子对比时请显式使用 `PredictOptions{AllIterations: true}` / `IterationEnd`，或在加载原生模型时设置 `LoadOptions.IgnoreBestIteration: true`。
 
@@ -284,3 +330,4 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - `FeatureImportance` 汇总所有已加载树的节点统计，不乘 DART 树权重，与 sequoia-boost 统计方式一致。
 - CSR 输入要求 `indptr` 从 0 开始、单调不减，且 `indptr[rows] == len(values)`；重复列以首次出现为准。
 - scikit-learn 模型要求类别特征为数值（字符串/对象类别会被拒绝）；自定义 `init_` 预测器、自定义 loss、Pipeline 以及任意 Python 预处理器不支持，会返回明确错误。类别推理使用 pickle 中的 `OrdinalEncoder` 类别表。
+- DeepFM 推理支持图内算子限定在文档所列子集（已验证 opset 17）的 ONNX 模型：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Identity`/`Cast`/`Constant`。模型必须恰好有一个 float32 输出。训练态 `BatchNormalization`/`Dropout`、控制流、自定义 domain、external data 以及 `Where`/`Min`/`Max`/`Split`/`GatherElements` 会被拒绝并报出具体节点名。`.pt` checkpoint 不能直接加载，需先导出 ONNX。Platt 参数不在 ONNX 图内，需通过 `deepfm.ApplyPlatt` 后处理。

@@ -16,6 +16,11 @@
   - 分类器与回归器支持 `*_as_tensor` 属性变体（`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`）。
   - 支持 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat` 无状态包装节点；不支持的包装节点报错包含具体 `op_type` 和节点名。
   - `BRANCH_NEQ` 的 NaN 路由与 ONNX Runtime 一致；不支持的节点/属性与多输入 `Concat` 等错误会带上节点与属性信息。
+- DeepFM ONNX 神经图推理（`deepfm` 包 + `internal/onnxproto` / `internal/onnxrt`）：
+  - 纯 Go ONNX 子集执行器，支持 `Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Identity`/`Cast`/`Constant`。
+  - 提供 `deepfm.Load` / `LoadBytes` / `LoadReader`、`Info` / `Inputs` / `Outputs`、`ValidateInputs`、`OutputShape`、`Predict` 与单行 `PredictOne`；支持两输入（`x_cat` + `x_num`）与单输入 DeepFM 布局、动态 batch、`ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper。
+  - 生成黄金 fixture 并与 ONNX Runtime 对齐（容差 `1e-4`）；新增基准测试与并发推理测试。
+  - 独立测试脚本：`testscripts/deepfm_train_export.py`（合成数据训练、导出两输入/单输入 ONNX 并做 ONNX Runtime 校验）与 `testscripts/deepfm_smoke_test.py`（Go `deepfm` 与 ONNX Runtime 端到端一致性）；`deepfm/testdata/gen_fixtures.py` 复用该独立导出脚本。
 - 加固 scikit-learn 预处理：不支持的 `ColumnTransformer` transformer（如 `StandardScaler`、`np.log1p`）现在会明确报错，不再当作透传；修复 `ColumnTransformer.transformers_` 依赖的 pickle 协议 4 list memo 更新。
 - 现代 XGBoost API：
   - 新增单行零分配入口 `PredictOne`。
@@ -30,6 +35,8 @@
 - 更新 README 中现代 XGBoost 输出形状、缺失值哨兵转换示例、`LoadReader` 内存说明。
 - 更新 README 与兼容性矩阵中的 ONNX `TreeEnsemble`、`*_as_tensor` 属性支持及 `post_transform` / 成员集合语义。
 - 补充原生 XGBoost 与 ONNX 在默认迭代范围、`base_score`、DART / `num_parallel_tree` 上的差异说明。
+- 更新 README 与兼容性矩阵中的 DeepFM 支持、使用示例、限制说明与神经 ONNX 子集说明。
+- 移除 README 兼容性说明中已不存在的 `docs/xgboost` 源码路径引用。
 
 ## v20261224
 

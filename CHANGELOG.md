@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `*_as_tensor` attribute variants (`nodes_values_as_tensor`, `target_weights_as_tensor`, `class_weights_as_tensor`, `base_values_as_tensor`) for classifier and regressor nodes.
   - Stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat`; unsupported wrapper errors include the concrete `op_type` and node name.
   - `BRANCH_NEQ` NaN routing matches ONNX Runtime; detailed errors for unsupported nodes/attributes and multi-input `Concat`.
+- DeepFM ONNX neural inference (`deepfm` package + `internal/onnxproto` / `internal/onnxrt`):
+  - pure-Go ONNX subset executor supporting `Gather`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`, elementwise `Add`/`Sub`/`Mul`/`Div`/`Pow`, `Clip`, `ReduceSum`/`ReduceMean`, `MatMul`, `Gemm`, eval `BatchNormalization`/`Dropout`, `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`, `Identity`/`Cast`/`Constant`.
+  - `deepfm.Load` / `LoadBytes` / `LoadReader`, `Info` / `Inputs` / `Outputs`, `ValidateInputs`, `OutputShape`, `Predict` and single-row `PredictOne`; two-input (`x_cat` + `x_num`) and single-input DeepFM layouts; dynamic batch; `ApplyPlatt` / `ApplyPlattInPlace` calibration helpers.
+  - verified against ONNX Runtime within `1e-4`; benchmarks and concurrent inference tests.
+  - standalone test scripts `testscripts/deepfm_train_export.py` (synthetic training, two-input/single-input ONNX export and ONNX Runtime verification) and `testscripts/deepfm_smoke_test.py` (end-to-end Go `deepfm` vs ONNX Runtime parity); `deepfm/testdata/gen_fixtures.py` reuses the standalone exporter.
 - scikit-learn preprocessing hardening: unsupported `ColumnTransformer` transformers (for example `StandardScaler` or `np.log1p`) now fail with a clear error instead of being treated as pass-through; fixed pickle protocol 4 list memoization used by `ColumnTransformer.transformers_`.
 - Modern XGBoost API:
   - Zero-allocation single-row `PredictOne`.
@@ -32,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Modern XGBoost output shapes, missing-sentinel conversion example and `LoadReader` memory notes in README.
 - ONNX `TreeEnsemble`, `*_as_tensor` attribute support and updated `post_transform` / membership semantics in README and compatibility matrix.
 - Native XGBoost vs ONNX differences for default iteration range, `base_score` and DART / `num_parallel_tree`.
+- DeepFM support, usage example, limitations and ONNX neural subset documented in `docs/deepfm-support-design.md`, README and compatibility matrix.
+- Removed stale `docs/xgboost` source-path reference from README compatibility notes.
 
 ## v20261224
 

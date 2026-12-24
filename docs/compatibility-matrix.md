@@ -8,6 +8,7 @@
 |---|---|---|---|---|
 | XGBoost 原生 | `xgb.Load` / `xgb.LoadBytes` / `xgb.LoadReader`，根包 `XGEnsembleFromFile` | JSON、UBJSON（XGBoost 1.6+ / 2.x / 3.x） | gbtree、dart、gblinear；多分类、vector-leaf 多目标、类别分裂、缺失值、迭代范围、TreeSHAP / FeatureImportance | 不支持旧版 XGBoost 二进制（由根包 legacy 路径处理）；自定义 objective 不支持 |
 | ONNX | `xgb.LoadONNX` / `xgb.LoadONNXBytes`，`xgb.Load` / 根包自动识别 | ONNX `ai.onnx.ml` `TreeEnsemble`、`TreeEnsembleClassifier`、`TreeEnsembleRegressor` | 二分类、多分类、回归、多输出（vector-leaf / 多 target）、数值/类别/成员集合节点、缺失值路由、常见后处理、无状态包装节点、`*_as_tensor` 属性 | 见第 5 节；无训练统计，因此 TreeSHAP / gain / cover 不可用 |
+| DeepFM（ONNX 神经图） | `deepfm.Load` / `LoadBytes` / `LoadReader` | 标准 ONNX 默认域子集（opset 17 验证） | 两输入 `x_cat + x_num` 与单输入 `input_features`；动态 batch；模型内数值标准化/PCA、BatchNorm eval、FM、DNN、Prior shift、Sigmoid | 仅支持第 5.5 节算子子集；不支持控制流/训练态/自定义算子；Platt 校准需外部后处理 |
 | LightGBM | 根包 `LGEnsembleFromFile` / `FromReader` | text、JSON；版本 `v2`、`v3`、`v4` | gbdt、rf、dart、linear tree；多分类、类别分裂、完整 objective 输出转换 | 不解析 LightGBM 旧版二进制之外的私有扩展；`custom` objective 输出 raw |
 | scikit-learn | 根包 `SKEnsembleFromFile` / `SKEnsembleFromReader` | pickle protocol `0`、`4`、`5`；NumPy 1.x / 2.x dtype | GBDT、DecisionTree、ExtraTree、RandomForest、ExtraTrees、HistGradientBoosting | 字符串/对象类别、自定义 `init_`、自定义 loss、Pipeline、任意 Python 预处理器不支持 |
 | 旧版 XGBoost 二进制 | 根包 `XGEnsembleFromFile` / `XGEnsembleFromReader` | legacy binary | gbtree、gblinear、dart；多分类、缺失值 | 保持旧实现语义与线程限制；新模型建议使用原生 JSON/UBJSON 或 ONNX |
@@ -121,6 +122,29 @@
 1. 优先使用与模型训练版本匹配的 `onnxmltools` / `xgboost` 导出。
 2. 分类器若导出 `ZipMap`，加载时仍可得到概率张量；如只需要张量可直接在导出时关闭 `ZipMap` 以减少包装。
 3. 回归 / 多输出模型请检查 `n_targets`、`base_values` 与 `post_transform`，并使用 `cmd/verify` 与 ONNX Runtime 结果做回归。
+
+### 5.5 DeepFM / 神经 ONNX 子集
+
+`deepfm` 包提供纯 Go 的 DeepFM ONNX 推理入口，完整设计见 `docs/deepfm-support-design.md`。
+
+- **输入布局**：
+  - 两输入：`x_cat`（int64 `[N,F]`）+ `x_num`（float32 `[N,D]`）；
+  - 单输入：`input_features`（float32 `[N,F+D]`），图内通过 `Slice` + `Cast` 得到类别索引；
+  - 支持动态 batch（`batch` 符号维），batch=0 返回 0 行结果。
+- **首期算子子集**：`Gather`、`Concat`、`Reshape`、`Shape`、`Slice`、`Squeeze`、`Unsqueeze`、`Flatten`、`Transpose`、`Add`、`Sub`、`Mul`、`Div`、`Pow`、`Clip`、`ReduceSum`、`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（eval）、`Relu`、`Sigmoid`、`Tanh`、`LeakyRelu`、`Dropout`（eval）、`Identity`、`Cast`、`Constant`。
+- **语义约定**：
+  - `BatchNormalization` 仅支持推理态（`training_mode=0` 或省略），使用 `input_mean`/`input_var`；
+  - `Dropout` 仅支持推理态（`training_mode` 为 false/省略），否则拒绝；
+  - `Cast` 支持 `FLOAT -> INT64/INT32`（向零截断）、`INT32/INT64 -> FLOAT` 等常见组合；
+  - `Clip` 支持 float32 与 int64（embedding `clamp`）；
+  - `Slice` 支持正 step、负轴/负索引与 `INT64_MAX` 结束值截断。
+- **不支持**：
+  - 控制流（`If`/`Loop`/`Scan`）、训练/反向算子、自定义 domain/Function、external data、SparseTensor、字符串/序列/Map、FP16/BF16/量化类型；
+  - `Where`、`Min`、`Max`、`Split`、`GatherElements`、`Expand`、`ConstantOfShape` 等扩展算子（后续阶段）。
+- **后处理**：
+  - 模型输出已包含图内 `Sigmoid` 与 `prior_logit_shift`；
+  - Platt 校准参数（`meta.json` 的 `platt`）不包含在 ONNX 图内，Go 侧可用 `deepfm.ApplyPlatt` / `ApplyPlattInPlace` 按训练脚本公式后处理。
+- **测试**：独立测试脚本 `testscripts/deepfm_train_export.py` 提供 DeepFM 训练/导出/ORT 校验（`python testscripts/deepfm_train_export.py`），`testscripts/deepfm_smoke_test.py` 端到端比对 Go `deepfm` 推理；`deepfm/testdata/gen_fixtures.py` 复用该脚本导出 two/single ONNX 与 ORT 黄金输出，`go test ./deepfm` 对齐容差 `1e-4`。
 
 ## 6. 跨格式语义差异
 

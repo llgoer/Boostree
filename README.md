@@ -15,13 +15,15 @@ Boostree is a high-performance, pure Go inference engine for GBRT (Gradient
 Boosting Regression Trees) models. It lets Go programs run models trained with
 popular frameworks without C API bindings or dynamic libraries.
 
-The repository contains two APIs:
+The repository provides three packages:
 
 - The root package `boostree` keeps the long-standing unified `Ensemble` API for
   LightGBM, legacy XGBoost binary, scikit-learn pickle and modern XGBoost models.
   Loading functions automatically detect XGBoost JSON/UBJSON/ONNX models.
 - The `xgb` package provides a focused, `float32`-native runtime for modern
   XGBoost models (XGBoost 1.6+/2.x/3.x JSON, UBJSON and ONNX).
+- The `deepfm` package runs ONNX DeepFM (and similar MLP/FM) neural graphs with a
+  pure-Go ONNX subset executor, with no cgo or ONNX Runtime dependency.
 
 **NOTE**: Before `1.0.0` release the API is subject to change.
 
@@ -82,6 +84,10 @@ The repository contains two APIs:
   - `*_as_tensor` attribute variants for `nodes_values`, `target_weights`, `class_weights` and `base_values`
   - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view); unsupported nodes report the concrete `op_type` and node name
   - pure Go protobuf parsing, no ONNX Runtime dependency
+- DeepFM ONNX neural inference (`deepfm` package):
+  - pure-Go ONNX subset executor (no cgo or ONNX Runtime): `Gather`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`, elementwise ops, `Clip`, `ReduceSum`/`ReduceMean`, `MatMul`, `Gemm`, `BatchNormalization` (eval), `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`, `Dropout` (eval), `Identity`/`Cast`/`Constant`
+  - supports two-input (`x_cat` int64 + `x_num` float32) and single-input (`input_features` float32) DeepFM exports, dynamic batch, in-graph numeric standardization / PCA, prior logit shift
+  - opset 17 exports are verified against ONNX Runtime within `1e-4`; optional `ApplyPlatt` / `ApplyPlattInPlace` helpers for post-ONNX calibration
 - Legacy XGBoost binary:
   - `gbtree`, `gblinear`, `dart`
   - multiclass and missing (`NaN`) values
@@ -219,8 +225,6 @@ model has a `best_iteration` attribute, the default iteration range is
 `PredictOptions{AllIterations: true}` or `IterationEnd` to override it, and
 `PredictOptions{OutputMargin: true}` to obtain raw margins.
 
-For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsemble` and `TreeEnsembleRegressor` return `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `TreeEnsemble` supports numeric branch modes and `BRANCH_MEMBER` (exact float set membership). `*_as_tensor` attributes are supported, and `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
-
 ### Parallel, sparse and base-margin prediction
 
 ```go
@@ -271,11 +275,63 @@ much cheaper XGBoost `approx_contribs` decision-path approximation (which still
 telescopes to the raw margin). `gblinear` models compute linear contributions
 directly and do not need statistics.
 
+### ONNX model loading
+
+```go
+model, err := xgb.LoadONNX("model.onnx")
+if err != nil {
+	panic(err)
+}
+```
+
+For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsemble` and `TreeEnsembleRegressor` return `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `TreeEnsemble` supports numeric branch modes and `BRANCH_MEMBER` (exact float set membership). `*_as_tensor` attributes are supported, and `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
+
+### DeepFM ONNX inference
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/llgoer/boostree/deepfm"
+)
+
+func main() {
+	model, err := deepfm.Load("deepfm.onnx", deepfm.LoadOptions{})
+	if err != nil {
+		panic(err)
+	}
+
+	// Inputs are fed in model.Inputs() order. Two-input layout: x_cat (int64) + x_num (float32).
+	// Shapes may be batched [1, cols] or unbatched [cols] for PredictOne.
+	feeds := []deepfm.Tensor{
+		deepfm.Int64Tensor([]int64{3, -1, 7}, 1, 3),
+		deepfm.Float32Tensor([]float32{0.1, -0.2, 0.3}, 1, 3),
+	}
+	out := make([]float32, 1)
+	if err := model.PredictOne(feeds, out, deepfm.PredictOptions{}); err != nil {
+		panic(err)
+	}
+
+	// Optional Platt calibration (a, b come from training metadata, not the ONNX graph).
+	prob := deepfm.ApplyPlatt(out, 0.8, -0.3)
+	fmt.Printf("prob: %f\n", prob[0])
+}
+```
+
+Single-input exports (`input_features` float32 `[batch, fields+numerics]`) use a single `Float32Tensor` feed. `Predict` runs batch inference (with optional `PredictOptions.Workers`); `PredictOne` is the single-row path. Unknown categorical values are encoded as `-1` and clamped inside the model; in-graph numeric standardization/PCA and the prior logit shift match the training/export script (`testscripts/deepfm_train_export.py`).
+
 ## Documentation
 
 Documentation is hosted on godoc ([link](https://godoc.org/github.com/llgoer/boostree)).
-Additional usage examples live in [ensemble_test.go](ensemble_test.go) and
-[model_test.go](xgb/model_test.go).
+Additional usage examples live in [ensemble_test.go](ensemble_test.go),
+[xgb/model_test.go](xgb/model_test.go) and `deepfm/deepfm_test.go`.
+
+DeepFM test scripts (no project configuration or external services required):
+- `python testscripts/deepfm_train_export.py`: train a small synthetic DeepFM, export two-input/single-input ONNX and verify against ONNX Runtime.
+- `python testscripts/deepfm_smoke_test.py`: end-to-end comparison of the Go `deepfm` package (batch, `PredictOne`, Platt) against ONNX Runtime.
+- `python deepfm/testdata/gen_fixtures.py`: regenerate the Go test fixtures and golden outputs.
 
 Command-line tools:
 - `go run ./cmd/xgb-inspect model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, output groups and support status.
@@ -287,10 +343,9 @@ Legacy compatibility results are recorded in [compatibility.md](compatibility.md
 See [docs/compatibility-matrix.md](docs/compatibility-matrix.md) for the consolidated support matrix, ONNX support list and cross-format semantic differences.
 API changes and backward-compatibility notes live in [NOTES.md](NOTES.md).
 
-Modern XGBoost semantics are aligned with the XGBoost 3.x source in
-`docs/xgboost` (prob-to-margin conversion, strict `<` numerical splits, missing
-value routing, categorical decisions, `iteration_indptr` handling and objective
-transforms).
+Modern XGBoost semantics are aligned with XGBoost 3.x (prob-to-margin
+conversion, strict `<` numerical splits, missing value routing, categorical
+decisions, `iteration_indptr` handling and objective transforms).
 
 **Cross-format caveat:** loading the same trained model from native JSON/UBJSON vs ONNX can differ in the default iteration range (native models may default to `best_iteration+1`, while ONNX usually has no such attribute and uses all iterations). `base_score` storage conventions in XGBoost 1.x vs 2.x/3.x and DART / `num_parallel_tree` representation in ONNX can also differ. For shadow comparisons, set `PredictOptions{AllIterations: true}` / `IterationEnd` explicitly, or load native models with `LoadOptions.IgnoreBestIteration: true`.
 
@@ -354,3 +409,14 @@ Single thread:
   rejected); custom `init_` predictors, custom losses, pipelines and arbitrary
   Python preprocessors are unsupported and return explicit errors. Categorical
   inference uses the pickled `OrdinalEncoder` categories.
+- DeepFM inference supports ONNX models whose graphs stay within the documented
+  operator subset (opset 17 verified): `Gather`, `Concat`, `Reshape` / `Shape` /
+  `Slice` / `Squeeze` / `Unsqueeze` / `Flatten` / `Transpose`, elementwise
+  `Add` / `Sub` / `Mul` / `Div` / `Pow`, `Clip`, `ReduceSum` / `ReduceMean`,
+  `MatMul`, `Gemm`, eval-mode `BatchNormalization` / `Dropout`, `Relu` /
+  `Sigmoid` / `Tanh` / `LeakyRelu`, `Identity` / `Cast` / `Constant`. Models must
+  have exactly one float32 output. Training-mode `BatchNormalization` / `Dropout`,
+  control flow, custom domains, external data and `Where` / `Min` / `Max` /
+  `Split` / `GatherElements` are rejected with the concrete node name. `.pt`
+  checkpoints are not loaded directly; export to ONNX first. Platt parameters
+  are not embedded in the ONNX graph and must be applied via `deepfm.ApplyPlatt`.
