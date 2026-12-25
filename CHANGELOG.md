@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Model probing, explicit contracts and snapshot observability (`xgb`):
+  - `xgb.ProbeFile` / `ProbeBytes` / `ProbeBytesWithOptions` returning `ProbeReport` (format, support level, metadata, output/feature contracts, `Warnings`, actionable `Reason`/`Hint`) without trial loading.
+  - `Model.OutputSpec()` (`OutputKind`: `positive_probability`, `class_probabilities`, `class_id`, `regression`, `multi_target`, `raw_margin`) and `Model.FeatureSpec()`; ONNX classifier `ClassLabels` from `classlabels_int64s` are preserved.
+  - `FeatureSchema` / `Model.ValidateFeatureSchema` with `MissingPolicy=nan_only` (only NaN is missing; numeric 0 stays a real value); name/type counts and order are checked at load time.
+  - `Model.Info()` (`ModelInfo`), `Model.Format()`, `Model.Source()` and `Model.Name()`; model loaders record format and source path.
+  - `Reloadable.Snapshot()` / `LastError()` / `Info()` / `OutputSpec()` / `FeatureSpec()` / `ValidateFeatureSchema`, plus `ReloadWithVersion` and `ReloadBytesWithVersion` recording source, version and load time; failed reloads keep the previous snapshot and record the error.
+  - `PredictOne` / `Predict` reuse a pooled raw-margin buffer for small multi-class models (`multi:softmax`), keeping single-row multi-class inference at 0 allocs/op after warmup.
+  - ONNX tree imports also accept `Reshape` / `Flatten` pass-through wrapper nodes (row-major feature order preserved).
+  - `cmd/xgb-inspect` now derives support and contract fields from `ProbeReport` and prints `output`, `features` and `warnings` in JSON output.
+  - New `cmd/xgb-convert` for ONNX ↔ XGBoost JSON conversion (`-to xgbjson|onnx`) with `-verify -data` prediction-parity checking; shared input parsing in `internal/predinput`.
+- DeepFM contracts (`deepfm`):
+  - `Model.InputSpec()` (`InputLayout`: `two_input` / `single_input`, names and static widths) and `Model.ValidateFeatureLayout(fields, numerics)`.
+  - `Model.OutputSpec()` (`DeepFMOutputKind`: `probability` / `logit`, inferred from the graph output producer tracing through stateless wrappers), `PlattParams`, `ValidatePlatt`, and `OutputSpec.CalibrateInPlace` to apply sigmoid (for logit models) and Platt calibration exactly once.
 - ONNX support extensions:
   - `TreeEnsemble` (ai.onnx.ml opset 5) with numeric branch modes, `BRANCH_MEMBER` exact float `membership_values`, missing-value routing, `SUM` / `AVERAGE` aggregation, multi-target output and post transforms.
   - `TreeEnsembleRegressor` with single/multi-output (multi-target / vector-leaf) models and `SUM` / `AVERAGE` aggregation.

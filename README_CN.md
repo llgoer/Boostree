@@ -56,19 +56,22 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 支持二分类 logistic、多分类 softmax、回归与多输出（多 target / vector-leaf；`aggregate_function` 支持 `SUM`、`AVERAGE`）
   - 支持 `LEAF`、`BRANCH_LT`、`BRANCH_LEQ`、`BRANCH_GT`、`BRANCH_GTE`、`BRANCH_EQ`、`BRANCH_NEQ` 节点，以及基于精确浮点 `membership_values` 的 `BRANCH_MEMBER` 节点；支持缺失值分支跟踪，未知节点模式会在构建树之前明确拒绝
   - 支持 `nodes_values`、`target_weights`、`class_weights` 与 `base_values` 的 `*_as_tensor` 属性变体
-  - 支持无状态包装节点 `Identity` / `Cast` / `ZipMap` 与单输入 `Concat`；`ZipMap` 包装时仍返回树输出的概率张量语义（不返回 ONNX map）；不支持的节点会报出具体 `op_type` 和节点名
+  - 支持无状态包装节点 `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` 与单输入 `Concat`；`ZipMap` 包装时仍返回树输出的概率张量语义（不返回 ONNX map）；`Reshape`/`Flatten` 保持行主序特征顺序；不支持的节点会报出具体 `op_type` 和节点名
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
 - DeepFM ONNX 神经图推理（`deepfm` 包）：
   - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素运算、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Dropout`（推理态）、`Identity`/`Cast`/`Constant`
   - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
+  - 显式输入/输出契约：`InputSpec` / `OutputSpec` / `ValidateFeatureLayout`，`PlattParams` / `ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`（logit 模型先 sigmoid 再 Platt，各自最多执行一次）
   - opset 17 导出模型与 ONNX Runtime 数值对齐（容差 `1e-4`）；提供可选 `ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper
 - 部署、导出、诊断与工具：
   - 可操作的 `xgb.LoadError`（格式、支持等级、`hint:` 提示）与 `xgb.SupportTable()`；旧版 `xgbin` 解析增加字符串/切片/树/节点上限硬保护
-  - `xgb.Reloadable` 热更新（原子快照切换、失败保留旧模型、并发安全）
+  - 模型探测 `xgb.ProbeFile` / `xgb.ProbeBytes`（`ProbeReport`：格式、支持等级、元信息、输出/特征契约、warnings、可操作的 `Reason`/`Hint`）
+  - 显式契约：`Model.OutputSpec()`（`OutputKind`）、`FeatureSpec` / `FeatureSchema` / `ValidateFeatureSchema`（`MissingPolicy=nan_only`）、`ModelInfo`、`Format()`、`Source()`
+  - `xgb.Reloadable` 热更新（原子快照切换、失败保留旧模型、并发安全），并提供 `Snapshot()` / `LastError()` / `ReloadWithVersion` / `ReloadBytesWithVersion` 以观测版本与来源
   - `Model.ExportXGBoostJSON[File]` 与 `Model.ExportONNX[File]`（标量数值树，含 DART 权重与 base_score 逆变换）
   - `Model.QuantizeThresholds`（按特征 int8 仿射量化阈值，叶子不变）与 `CheckQuantizedParity[WithGate]` parity 门禁
   - profiling（`ProfileWalk`、`ProfileDense`）、结构统计（`TreeStats`）、文本/DOT dump（`DumpText`、`DumpDOT`）、`FeatureImportanceNamed` 与 `ExpectedValue`
-  - `cmd/compare` 带配对 Bootstrap 的带标签评测；`cmd/xgb-inspect` 支持 JSON 输出、树统计与特征重要性
+  - `cmd/compare` 带配对 Bootstrap 的带标签评测；`cmd/xgb-inspect` 基于 `ProbeReport` 输出 JSON、树统计与特征重要性；`cmd/xgb-convert` 支持 ONNX ↔ XGBoost JSON 转换与一致性校验
 - 旧版 XGBoost 二进制模型：
   - 支持 `gbtree`、`gblinear`、`dart`
   - 支持多分类及缺失值（`NaN`）
@@ -183,6 +186,46 @@ for r := 0; r < rows; r++ {
 
 `xgb.Model.Predict` 默认会应用模型目标函数转换（例如 `binary:logistic` 每行返回一个正类概率）。如果模型包含 `best_iteration` 属性，默认迭代范围为 `best_iteration+1`，与 XGBoost sklearn 封装行为一致。可以通过 `PredictOptions{AllIterations: true}` 或 `IterationEnd` 覆盖默认范围，通过 `PredictOptions{OutputMargin: true}` 获取原始 margin 分数。
 
+### 模型探测、契约与快照
+
+```go
+// 无需试错即可判定模型是否可被 Boostree 服务。
+report := xgb.ProbeFile("model.onnx")
+if !report.Supported {
+	log.Printf("unsupported: %s (hint: %s)", report.Reason, report.Hint)
+}
+for _, w := range report.Warnings {
+	log.Println("warning:", w)
+}
+
+model, err := xgb.Load("model.onnx")
+if err != nil {
+	panic(err)
+}
+
+// 按显式输出契约分派，不再靠输出列数猜语义。
+if model.OutputSpec().Kind == xgb.OutputPositiveProbability {
+	p1 := make([]float32, model.OutputSpec().Groups)
+	if err := model.PredictOne(features, p1, xgb.PredictOptions{}); err != nil {
+		panic(err)
+	}
+}
+
+// 校验线上特征契约（顺序、数量、缺失策略）。
+if err := model.ValidateFeatureSchema(xgb.FeatureSchema{
+	Names:         []string{"feature_0", "feature_1"},
+	Types:         []string{"float", "float"},
+	MissingPolicy: xgb.MissingNaNOnly, // 只有 NaN 是 missing；0 是真实值
+}); err != nil {
+	panic(err)
+}
+
+info := model.Info() // Format、Source、Features、Output、NumTrees、Attributes 等
+_ = info
+```
+
+`OutputSpec.Kind` 取值为 `positive_probability`、`class_probabilities`、`class_id`、`regression`、`multi_target` 或 `raw_margin`（`binary:logitraw` 及无后处理的 ONNX 分类器）；`OutputSpec.Groups` 是 `Predict` 输出宽度，`OutputSpec.RawGroups` 是 `PredictRaw` 输出宽度。`ProbeReport.Warnings` 会提示 `best_iteration`、DART、`num_parallel_tree` 等可能导致原生与 ONNX 模型预测差异的因素。
+
 ### 并行、稀疏与 base_margin 预测
 
 ```go
@@ -236,7 +279,7 @@ if err != nil {
 }
 ```
 
-对于由 XGBoost 二分类 logistic 模型转换得到的 ONNX `TreeEnsembleClassifier`，`model.Predict` 返回每行正类概率 `p1`，与常见 ONNX 推理结果中取 `[batch, 2]` 第二列的概率语义一致。`TreeEnsemble` 与 `TreeEnsembleRegressor` 返回每行 `n_targets` 个值；`aggregate_function` 支持 `SUM` / `AVERAGE`。`TreeEnsemble` 支持数值比较模式与 `BRANCH_MEMBER`（精确浮点集合成员判断）。支持 `*_as_tensor` 属性变体及 `Identity` / `Cast` / `ZipMap` / 单输入 `Concat` 包装节点（`ZipMap` 仍返回概率张量视图）。加载时也可直接使用 `xgb.Load` 或 `boostree.XGEnsembleFromFile` 自动识别 `.onnx`。
+对于由 XGBoost 二分类 logistic 模型转换得到的 ONNX `TreeEnsembleClassifier`，`model.Predict` 返回每行正类概率 `p1`，与常见 ONNX 推理结果中取 `[batch, 2]` 第二列的概率语义一致。`TreeEnsemble` 与 `TreeEnsembleRegressor` 返回每行 `n_targets` 个值；`aggregate_function` 支持 `SUM` / `AVERAGE`。`TreeEnsemble` 支持数值比较模式与 `BRANCH_MEMBER`（精确浮点集合成员判断）。支持 `*_as_tensor` 属性变体及 `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` / 单输入 `Concat` 包装节点（`ZipMap` 仍返回概率张量视图）。加载时也可直接使用 `xgb.Load` 或 `boostree.XGEnsembleFromFile` 自动识别 `.onnx`。
 
 ### DeepFM ONNX 推理
 
@@ -266,27 +309,38 @@ func main() {
 		panic(err)
 	}
 
-	// 可选 Platt 校准（a、b 来自训练元信息，不包含在 ONNX 图内）。
-	prob := deepfm.ApplyPlatt(out, 0.8, -0.3)
-	fmt.Printf("prob: %f\n", prob[0])
+	// 可选 Platt 校准：OutputSpec 负责 logit→sigmoid→Platt，且各自只执行一次。
+	outSpec := model.OutputSpec()
+	if err := outSpec.CalibrateInPlace(out, &deepfm.PlattParams{A: 0.8, B: -0.3}); err != nil {
+		panic(err)
+	}
+	fmt.Printf("prob: %f\n", out[0])
 }
 ```
 
 单输入导出（`input_features` float32 `[batch, fields+numerics]`）只需传入一个 `Float32Tensor`。`Predict` 用于批量推理（支持 `PredictOptions.Workers`），`PredictOne` 为单行入口。未知类别值以 `-1` 传入并在模型内 clamp；模型内数值标准化/PCA 与先验 logit 偏移与训练/导出脚本（`testscripts/deepfm_train_export.py`）一致。
 
+模型契约：`model.InputSpec()` 返回输入布局（`two_input` / `single_input`）、输入名与静态宽度；`model.ValidateFeatureLayout(fields, numerics)` 在线上特征配置与模型不匹配时尽早报错（单输入模型需满足 `fields+numerics` 等于展平宽度）。`model.OutputSpec()` 会根据图输出生产者识别 `probability`（输出由 `Sigmoid` 产生，可穿透 `Identity`/`Cast`/`Reshape`/`Squeeze`/`Unsqueeze`/`Flatten`/`Dropout`）或 `logit`；`OutputSpec.CalibrateInPlace` 只执行一次概率化与可选 `PlattParams` 校准（`ValidatePlatt` 校验参数有限性）。
+
 ### 热更新、导出、量化与诊断
 
 ```go
-// 热更新：预测始终读取单个不可变快照；加载失败保留旧模型。
+// 热更新：预测始终读取单个不可变快照；加载失败保留旧模型并记录 LastError。
+// ReloadWithVersion 可透传调用方版本号（如 .version 内容）。
 rm, err := xgb.NewReloadable("model.json", xgb.LoadOptions{})
 if err != nil {
 	panic(err)
 }
-if err := rm.Reload("model-v2.json"); err != nil {
-	// 继续使用旧模型
+snap, err := rm.ReloadWithVersion("model-v2.json", "20261225-01")
+if err != nil {
+	// 继续使用旧模型；rm.LastError() 给出失败原因
+	log.Printf("reload failed: %v", err)
 }
 out := make([]float32, rm.TransformedOutputGroups())
 _ = rm.PredictOne(input, out, xgb.PredictOptions{})
+cur := rm.Snapshot() // cur.Model、cur.Info、cur.Source、cur.Version、cur.LoadedAt、cur.LastError
+_ = snap
+_ = cur
 
 // 导出：XGBoost 3.x JSON 或 ONNX 树集成（标量数值树）。
 if err := model.ExportXGBoostJSONFile("model.out.json"); err != nil {
@@ -335,9 +389,10 @@ DeepFM 测试脚本（不依赖原项目配置或外部服务）：
 - `python deepfm/testdata/gen_fixtures.py`：重新生成 Go 测试 fixture 与黄金输出。
 
 命令行工具：
-- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、树深度/节点/叶子统计、特征重要性与支持状态。
+- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、输出/特征契约、warnings、树深度/节点/叶子统计、特征重要性与支持状态（支持判定来自 `xgb.ProbeBytesWithOptions`）。
 - `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`：带标签评测与配对 Bootstrap 对比。
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`：与 ONNX Runtime / Python 参考结果比对预测。
+- `go run ./cmd/xgb-convert -in model.onnx -out model.xgb.json -verify -data golden.tsv`：在 ONNX 树集成与 XGBoost JSON 之间互转（`-to xgbjson|onnx`，默认按 `-out` 后缀推断），并在样本数据上校验预测一致性。
 
 ## 兼容性
 

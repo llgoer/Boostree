@@ -89,6 +89,14 @@ type Model struct {
 	// "gblinear".
 	BoosterName string
 
+	// format/source describe where the model came from (set at load time,
+	// immutable afterwards). onnxTask is "classifier", "regressor" or
+	// "ensemble" for ONNX imports; classLabels holds ONNX classlabels_int64s.
+	format      Format
+	source      string
+	onnxTask    string
+	classLabels []int64
+
 	// gbtree/dart fields.
 	Trees           []*Tree
 	TreeInfo        []int32
@@ -281,6 +289,7 @@ func LoadWithOptions(path string, opts LoadOptions) (*Model, error) {
 	if err != nil {
 		return nil, withLoadErrorPath(path, err)
 	}
+	m.source = path
 	return m, nil
 }
 
@@ -305,6 +314,7 @@ func LoadBytesWithOptions(data []byte, opts LoadOptions) (*Model, error) {
 		if err != nil {
 			return nil, wrapLoadError("", FormatONNX, "load", fmt.Errorf("load xgboost ONNX model: %w", err))
 		}
+		m.format = FormatONNX
 		applyLoadOptions(m, opts)
 		return m, nil
 	}
@@ -379,7 +389,12 @@ func decodeModelBytes(data []byte, format Format, opts LoadOptions) (*Model, err
 	default:
 		return nil, fmt.Errorf("unsupported xgboost model format %d", format)
 	}
-	return modelFromWire(wire)
+	m, err := modelFromWire(wire)
+	if err != nil {
+		return nil, err
+	}
+	m.format = format
+	return m, nil
 }
 
 // DetectFormat detects whether data is an XGBoost JSON or UBJSON model. Old

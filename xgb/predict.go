@@ -22,6 +22,32 @@ var predictScratchPool = sync.Pool{
 	New: func() any { return &predictScratch{} },
 }
 
+// maxPooledRawLen bounds the temporary raw-margin buffers kept in the pool.
+// Small single-row/batch multi-class paths (for example multi:softmax, where
+// the transformed width differs from the raw width) reuse these buffers so
+// PredictOne stays allocation-free after warmup.
+const maxPooledRawLen = 4096
+
+var rawScratchPool = sync.Pool{
+	New: func() any { return new([]float32) },
+}
+
+func getRawScratch(n int) ([]float32, *[]float32) {
+	p := rawScratchPool.Get().(*[]float32)
+	if cap(*p) < n {
+		*p = make([]float32, n)
+	} else {
+		*p = (*p)[:n]
+	}
+	return *p, p
+}
+
+func putRawScratch(p *[]float32) {
+	if p != nil {
+		rawScratchPool.Put(p)
+	}
+}
+
 // resolveTreeRange resolves a layer range to the half-open tree index range.
 func (m *Model) resolveTreeRange(opt PredictOptions) (int, int, error) {
 	if m.BoosterName == "gblinear" {
@@ -750,7 +776,15 @@ func (m *Model) Predict(input []float32, rows, cols int, out []float32, opt Pred
 		}
 		return m.Objective.transform(res, rows, res, workers)
 	}
-	raw := make([]float32, rows*m.outputGroups)
+	needRaw := rows * m.outputGroups
+	var raw []float32
+	if needRaw <= maxPooledRawLen {
+		var pooled *[]float32
+		raw, pooled = getRawScratch(needRaw)
+		defer putRawScratch(pooled)
+	} else {
+		raw = make([]float32, needRaw)
+	}
 	if err := m.PredictRaw(input, rows, cols, raw, opt); err != nil {
 		return err
 	}
@@ -799,7 +833,15 @@ func (m *Model) PredictCSR(indptr, cols []int, vals []float32, rows, ncols int, 
 		}
 		return m.Objective.transform(res, rows, res, workers)
 	}
-	raw := make([]float32, rows*m.outputGroups)
+	needRaw := rows * m.outputGroups
+	var raw []float32
+	if needRaw <= maxPooledRawLen {
+		var pooled *[]float32
+		raw, pooled = getRawScratch(needRaw)
+		defer putRawScratch(pooled)
+	} else {
+		raw = make([]float32, needRaw)
+	}
 	if err := m.PredictRawCSR(indptr, cols, vals, rows, ncols, raw, opt); err != nil {
 		return err
 	}

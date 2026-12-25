@@ -1,5 +1,9 @@
 // Command xgb-inspect prints metadata, structure statistics and support status
 // for an XGBoost or ONNX tree ensemble model without running a prediction.
+//
+// Support/format/output-contract fields come from xgb.ProbeBytesWithOptions so
+// the CLI and library agree; tree statistics and feature importance are
+// computed from the loaded model when supported.
 package main
 
 import (
@@ -24,6 +28,22 @@ type treeStatsJSON struct {
 	PerTree     []xgb.TreeStats `json:"per_tree,omitempty"`
 }
 
+type outputSpecJSON struct {
+	Kind           string  `json:"kind"`
+	Groups         int     `json:"groups"`
+	RawGroups      int     `json:"raw_groups"`
+	RawTransformer string  `json:"raw_transformer,omitempty"`
+	Note           string  `json:"note,omitempty"`
+	ClassLabels    []int64 `json:"class_labels,omitempty"`
+}
+
+type featureSpecJSON struct {
+	NumFeatures   int      `json:"num_features"`
+	Names         []string `json:"names,omitempty"`
+	Types         []string `json:"types,omitempty"`
+	MissingPolicy string   `json:"missing_policy"`
+}
+
 type inspectOutput struct {
 	Supported bool   `json:"supported"`
 	Format    string `json:"format,omitempty"`
@@ -39,6 +59,9 @@ type inspectOutput struct {
 	DefaultIterationEnd     int    `json:"default_iteration_end"`
 	OutputGroups            int    `json:"output_groups"`
 	TransformedOutputGroups int    `json:"transformed_output_groups"`
+
+	Output   *outputSpecJSON  `json:"output,omitempty"`
+	Features *featureSpecJSON `json:"features,omitempty"`
 
 	NumParallelTree int       `json:"num_parallel_tree,omitempty"`
 	WeightDropCount int       `json:"weight_drop_count,omitempty"`
@@ -56,9 +79,10 @@ type inspectOutput struct {
 	ImportanceType string             `json:"importance_type,omitempty"`
 	Importance     map[string]float64 `json:"importance,omitempty"`
 
-	SupportLevel string `json:"support_level,omitempty"`
-	Error        string `json:"error,omitempty"`
-	Hint         string `json:"hint,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+	SupportLevel string   `json:"support_level,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	Hint         string   `json:"hint,omitempty"`
 }
 
 func main() {
@@ -84,62 +108,93 @@ func main() {
 		os.Exit(2)
 	}
 
+	out, code := inspectFile(path, xgb.LoadOptions{
+		KeepStats:           *keepStats,
+		IgnoreBestIteration: *ignoreBest,
+	}, *perTree, kind)
+	emit(out, *jsonOut)
+	os.Exit(code)
+}
+
+func inspectFile(path string, opts xgb.LoadOptions, perTree bool, kind *xgb.ImportanceType) (inspectOutput, int) {
 	out := inspectOutput{Supported: false, Format: "unknown", SupportLevel: xgb.SupportUnsupported.String()}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		out.Error = err.Error()
 		out.Hint = "check that the model path exists and is readable"
-		emit(out, *jsonOut)
-		os.Exit(1)
+		return out, 1
 	}
-	format, err := xgb.DetectFormat(data)
-	if err != nil {
-		recordError(&out, err)
-		emit(out, *jsonOut)
-		os.Exit(1)
-	}
-	out.Format = formatName(format)
-	out.SupportLevel = xgb.SupportOf(format).Level.String()
 
-	m, err := xgb.LoadBytesWithOptions(data, xgb.LoadOptions{
-		KeepStats:           *keepStats,
-		IgnoreBestIteration: *ignoreBest,
-	})
+	report := xgb.ProbeBytesWithOptions(data, opts)
+	out.Supported = report.Supported
+	out.Format = formatName(report.Format)
+	out.SupportLevel = report.SupportLevel.String()
+	if !report.Supported {
+		if report.Err != nil {
+			out.Error = report.Err.Error()
+		} else {
+			out.Error = report.Reason
+		}
+		out.Hint = report.Hint
+		var le *xgb.LoadError
+		if errors.As(report.Err, &le) {
+			out.SupportLevel = le.Level.String()
+			if le.Format != xgb.FormatAuto {
+				out.Format = formatName(le.Format)
+			}
+		}
+		return out, 1
+	}
+
+	out.Booster = report.Booster
+	out.Objective = report.Objective
+	out.NumFeatures = report.NumFeatures
+	out.NumClasses = report.NumClasses
+	out.NumTargets = report.NumTargets
+	out.NumTrees = report.NumTrees
+	out.NumIterations = report.NumIterations
+	out.BestIteration = report.BestIteration
+	out.DefaultIterationEnd = report.DefaultIterationEnd
+	// output_groups keeps its historical meaning (raw width); the transformed
+	// width is reported separately, matching the pre-Probe JSON schema.
+	out.OutputGroups = report.RawOutputGroups
+	out.TransformedOutputGroups = report.OutputGroups
+	out.NumParallelTree = report.NumParallelTree
+	out.WeightDropCount = report.WeightDropCount
+	out.HasStats = report.HasStats
+	out.HasLossChanges = report.HasLossChanges
+	out.HasVectorLeaf = report.HasVectorLeaf
+	out.Quantized = report.Quantized
+	out.FeatureNames = report.Features.Names
+	out.FeatureTypes = report.Features.Types
+	out.Attributes = report.Attributes
+	out.Warnings = report.Warnings
+	out.Output = &outputSpecJSON{
+		Kind:           string(report.Output.Kind),
+		Groups:         report.Output.Groups,
+		RawGroups:      report.Output.RawGroups,
+		RawTransformer: report.Output.RawTransformer,
+		Note:           report.Output.Note,
+		ClassLabels:    report.Output.ClassLabels,
+	}
+	out.Features = &featureSpecJSON{
+		NumFeatures:   report.Features.NumFeatures,
+		Names:         report.Features.Names,
+		Types:         report.Features.Types,
+		MissingPolicy: string(report.Features.MissingPolicy),
+	}
+
+	// Load the model for structural statistics, base score and importance.
+	// Probe already validated it; a failure here would indicate a bug and is
+	// surfaced as an inspect error.
+	m, err := xgb.LoadBytesWithOptions(data, opts)
 	if err != nil {
-		out.Format = formatName(format)
-		recordError(&out, err)
-		emit(out, *jsonOut)
-		os.Exit(1)
+		out.Supported = false
+		out.Error = err.Error()
+		out.Hint = report.Hint
+		return out, 1
 	}
-	out.Supported = true
-	out.Booster = m.BoosterName
-	out.Objective = m.ObjectiveName()
-	out.NumFeatures = m.NumFeatures()
-	out.NumClasses = m.NumClasses()
-	out.NumTargets = m.NumTargets()
-	out.NumTrees = m.NumTrees()
-	out.NumIterations = m.NumIterations()
-	if best, ok := m.BestIteration(); ok {
-		b := best
-		out.BestIteration = &b
-	}
-	out.DefaultIterationEnd = m.DefaultIterationEnd()
-	out.OutputGroups = m.OutputGroups()
-	out.TransformedOutputGroups = m.TransformedOutputGroups()
-	out.HasStats = m.HasStats()
-	out.HasLossChanges = m.HasLossChanges()
-	out.HasVectorLeaf = m.HasVectorLeaf()
-	out.NumParallelTree = m.NumParallelTree
-	out.WeightDropCount = len(m.WeightDrop)
 	out.BaseScore = append([]float32(nil), m.BaseScore...)
-	out.FeatureNames = m.FeatureNames()
-	out.FeatureTypes = m.FeatureTypes()
-	if len(m.Attributes) > 0 {
-		out.Attributes = m.Attributes
-	}
-	if qi := m.QuantizationInfo(); qi != nil {
-		out.Quantized = true
-	}
 	if st := m.TreeStats(); st.NumTrees > 0 {
 		ts := &treeStatsJSON{
 			NumTrees:    st.NumTrees,
@@ -149,7 +204,7 @@ func main() {
 			MinLeaves:   st.MinLeaves,
 			MaxLeaves:   st.MaxLeaves,
 		}
-		if *perTree {
+		if perTree {
 			ts.PerTree = st.Trees
 		}
 		out.TreeStats = ts
@@ -159,13 +214,12 @@ func main() {
 		if ierr != nil {
 			out.Error = ierr.Error()
 			out.Hint = "load with -keep-stats for gain/cover importance"
-			emit(out, *jsonOut)
-			os.Exit(1)
+			return out, 1
 		}
 		out.ImportanceType = importanceTypeName(*kind)
 		out.Importance = importanceMap(m, scores)
 	}
-	emit(out, *jsonOut)
+	return out, 0
 }
 
 func parseImportanceKind(s string) (*xgb.ImportanceType, error) {
@@ -224,20 +278,6 @@ func importanceMap(m *xgb.Model, scores []float64) map[string]float64 {
 	return out
 }
 
-func recordError(out *inspectOutput, err error) {
-	out.Error = err.Error()
-	var le *xgb.LoadError
-	if errors.As(err, &le) {
-		// Keep the full actionable message in Error for humans, and expose the
-		// structured hint/level alongside it.
-		out.Hint = le.Hint
-		out.SupportLevel = le.Level.String()
-		if le.Format != xgb.FormatAuto {
-			out.Format = formatName(le.Format)
-		}
-	}
-}
-
 func emit(out inspectOutput, asJSON bool) {
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -269,8 +309,14 @@ func emit(out inspectOutput, asJSON bool) {
 	fmt.Printf("DefaultIterationEnd: %d\n", out.DefaultIterationEnd)
 	fmt.Printf("OutputGroups: %d\n", out.OutputGroups)
 	fmt.Printf("TransformedOutputGroups: %d\n", out.TransformedOutputGroups)
+	if out.Output != nil {
+		fmt.Printf("OutputKind: %s (groups=%d raw_groups=%d)\n", out.Output.Kind, out.Output.Groups, out.Output.RawGroups)
+	}
 	fmt.Printf("HasStats: %v\n", out.HasStats)
 	fmt.Printf("HasVectorLeaf: %v\n", out.HasVectorLeaf)
+	if out.Features != nil {
+		fmt.Printf("MissingPolicy: %s\n", out.Features.MissingPolicy)
+	}
 	if len(out.BaseScore) > 0 {
 		fmt.Printf("BaseScore: %v\n", out.BaseScore)
 	}
@@ -303,6 +349,12 @@ func emit(out inspectOutput, asJSON bool) {
 		fmt.Println("Attributes:")
 		for _, k := range keys {
 			fmt.Printf("  %s=%s\n", k, out.Attributes[k])
+		}
+	}
+	if len(out.Warnings) > 0 {
+		fmt.Println("Warnings:")
+		for _, w := range out.Warnings {
+			fmt.Printf("  - %s\n", w)
 		}
 	}
 	if len(out.Importance) > 0 {

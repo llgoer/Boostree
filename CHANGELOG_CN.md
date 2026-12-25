@@ -10,6 +10,20 @@
 ## Unreleased
 
 ### 新增
+
+- 模型探测、显式契约与快照可观测（`xgb`）：
+  - 新增 `xgb.ProbeFile` / `ProbeBytes` / `ProbeBytesWithOptions`，返回 `ProbeReport`（格式、支持等级、元信息、输出/特征契约、`Warnings`、可操作的 `Reason`/`Hint`），无需试错加载。
+  - 新增 `Model.OutputSpec()`（`OutputKind`：`positive_probability`、`class_probabilities`、`class_id`、`regression`、`multi_target`、`raw_margin`）与 `Model.FeatureSpec()`；保留 ONNX 分类器 `classlabels_int64s` 为 `ClassLabels`。
+  - 新增 `FeatureSchema` / `Model.ValidateFeatureSchema` 与 `MissingPolicy=nan_only`（只有 NaN 是 missing，数值 0 仍为真实值）；加载期校验特征名/类型数量与顺序。
+  - 新增 `Model.Info()`（`ModelInfo`）、`Model.Format()`、`Model.Source()` 与 `Model.Name()`；加载器记录格式与来源路径。
+  - `Reloadable` 新增 `Snapshot()` / `LastError()` / `Info()` / `OutputSpec()` / `FeatureSpec()` / `ValidateFeatureSchema`，以及 `ReloadWithVersion` / `ReloadBytesWithVersion`，记录来源、版本与加载时间；失败保留旧快照并记录错误。
+  - `PredictOne` / `Predict` 对小规模多分类模型（`multi:softmax`）复用池化 raw-margin 缓冲，预热后单行多分类推理保持 0 allocs/op。
+  - ONNX 树模型导入额外支持 `Reshape` / `Flatten` 透传包装节点（保持行主序特征顺序）。
+  - `cmd/xgb-inspect` 的支持判定与契约字段改为基于 `ProbeReport`，JSON 输出新增 `output`、`features` 与 `warnings`。
+  - 新增 `cmd/xgb-convert`，支持 ONNX ↔ XGBoost JSON 转换（`-to xgbjson|onnx`）与 `-verify -data` 一致性校验；输入解析抽到 `internal/predinput`。
+- DeepFM 契约（`deepfm`）：
+  - 新增 `Model.InputSpec()`（`InputLayout`：`two_input` / `single_input`，输入名与静态宽度）与 `Model.ValidateFeatureLayout(fields, numerics)`。
+  - 新增 `Model.OutputSpec()`（`DeepFMOutputKind`：`probability` / `logit`，通过追踪图输出生产者并穿透无状态包装节点识别）、`PlattParams`、`ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`，保证 sigmoid（如为 logit 模型）与 Platt 校准各只执行一次。
 - ONNX 支持扩展：
   - 新增 `TreeEnsemble`（ai.onnx.ml opset 5），支持数值比较模式、基于精确浮点 `membership_values` 的 `BRANCH_MEMBER`、缺失值路由、`SUM` / `AVERAGE` 聚合、多目标输出与后处理。
   - 新增 `TreeEnsembleRegressor`，支持单输出、多输出（多 target / vector-leaf）及 `SUM` / `AVERAGE` 聚合。

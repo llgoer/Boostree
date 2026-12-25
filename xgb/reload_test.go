@@ -155,4 +155,120 @@ func TestReloadableNil(t *testing.T) {
 	if NewReloadableFromModel(nil, LoadOptions{}) != nil {
 		t.Fatal("expected nil")
 	}
+	if snap := r.Snapshot(); snap.Model != nil || snap.LastError != nil {
+		t.Fatalf("unexpected nil snapshot: %+v", snap)
+	}
+	if r.LastError() != nil {
+		t.Fatal("nil LastError should be nil")
+	}
+}
+
+func TestReloadableSnapshotVersionAndLastError(t *testing.T) {
+	p1 := writeTempModel(t, "s1.json", constantModel(t, 1))
+	p2 := writeTempModel(t, "s2.json", constantModel(t, 2))
+
+	r, err := NewReloadable(p1, LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := r.Snapshot()
+	if snap.Model == nil || snap.Source != p1 || snap.Version != "" || snap.LastError != nil || snap.LoadedAt.IsZero() {
+		t.Fatalf("initial snapshot: %+v", snap)
+	}
+	if snap.Info.Format != FormatJSON || snap.Info.NumFeatures != 2 || snap.Info.Output.Kind != OutputRegression {
+		t.Fatalf("initial snapshot info: %+v", snap.Info)
+	}
+	firstLoaded := snap.LoadedAt
+
+	out := make([]float32, 1)
+	in := []float32{0, 0}
+	if err := r.PredictOne(in, out, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap2, err := r.ReloadWithVersion(p2, "v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Source != p2 || snap2.Version != "v2" || snap2.LastError != nil || snap2.Model == nil {
+		t.Fatalf("reloaded snapshot: %+v", snap2)
+	}
+	if snap2.LoadedAt.Before(firstLoaded) {
+		t.Fatalf("LoadedAt went backwards: %v < %v", snap2.LoadedAt, firstLoaded)
+	}
+	if err := r.PredictOne(in, out, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if out[0] != 2 {
+		t.Fatalf("prediction after ReloadWithVersion=%v want 2", out[0])
+	}
+
+	// Failed reload keeps the old model and metadata, and records LastError.
+	badPath := filepath.Join(t.TempDir(), "missing.json")
+	snap3, err := r.ReloadWithVersion(badPath, "v3")
+	if err == nil {
+		t.Fatal("expected reload error")
+	}
+	if snap3.Version != "v2" || snap3.Source != p2 || snap3.LastError == nil {
+		t.Fatalf("snapshot after failed reload: %+v", snap3)
+	}
+	if snap3.Model != snap2.Model {
+		t.Fatal("failed reload must keep the previous model")
+	}
+	if r.LastError() == nil {
+		t.Fatal("expected LastError after failed reload")
+	}
+	got := r.Snapshot()
+	if got.Version != "v2" || got.Source != p2 || got.LastError == nil {
+		t.Fatalf("Snapshot after failed reload: %+v", got)
+	}
+	if err := r.PredictOne(in, out, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if out[0] != 2 {
+		t.Fatalf("prediction after failed reload=%v want 2", out[0])
+	}
+
+	snap4, err := r.ReloadBytesWithVersion(constantModel(t, 3), "v4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap4.Version != "v4" || snap4.Source != "" || snap4.LastError != nil {
+		t.Fatalf("bytes snapshot: %+v", snap4)
+	}
+	if r.LastError() != nil {
+		t.Fatal("LastError should clear after successful reload")
+	}
+	if err := r.PredictOne(in, out, PredictOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if out[0] != 3 {
+		t.Fatalf("prediction after ReloadBytesWithVersion=%v want 3", out[0])
+	}
+
+	// Plain Reload clears Version and records the new source.
+	if err := r.Reload(p1); err != nil {
+		t.Fatal(err)
+	}
+	got = r.Snapshot()
+	if got.Source != p1 || got.Version != "" || got.LastError != nil {
+		t.Fatalf("snapshot after plain Reload: %+v", got)
+	}
+
+	// Forwarded contract helpers.
+	if r.Info().NumFeatures != 2 || r.Info().OutputGroups != 1 {
+		t.Fatalf("Info=%+v", r.Info())
+	}
+	if r.OutputSpec().Kind != OutputRegression {
+		t.Fatalf("OutputSpec=%+v", r.OutputSpec())
+	}
+	if r.FeatureSpec().MissingPolicy != MissingNaNOnly {
+		t.Fatalf("FeatureSpec=%+v", r.FeatureSpec())
+	}
+	if err := r.ValidateFeatureSchema(FeatureSchema{Names: []string{"a", "b"}}); err != nil {
+		t.Fatalf("ValidateFeatureSchema: %v", err)
+	}
+	if err := r.ValidateFeatureSchema(FeatureSchema{Names: []string{"a"}}); err == nil {
+		t.Fatal("expected schema count mismatch")
+	}
 }

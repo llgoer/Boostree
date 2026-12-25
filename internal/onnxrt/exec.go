@@ -245,6 +245,39 @@ func (m *Model) evalStep(st *step, ins []*Tensor) ([]*Tensor, error) {
 	}
 }
 
+// OutputProducerOp returns the op_type of the node that produces the first
+// graph output. Stateless wrapper nodes (Identity, Cast, Reshape, Squeeze,
+// Unsqueeze, Flatten, Dropout) are traced through to the nearest producing
+// node. An empty string is returned when the output is directly an input or
+// initializer.
+func (m *Model) OutputProducerOp() string {
+	if m == nil || len(m.outputRefs) == 0 {
+		return ""
+	}
+	ref := m.outputRefs[0]
+	for depth := 0; depth < 64; depth++ {
+		if ref.kind != refSlot || ref.idx < 0 || ref.idx >= len(m.slotProducer) {
+			return ""
+		}
+		si := m.slotProducer[ref.idx]
+		if si < 0 || si >= len(m.steps) {
+			return ""
+		}
+		st := &m.steps[si]
+		switch st.opType {
+		case "Identity", "Cast", "Reshape", "Squeeze", "Unsqueeze", "Flatten", "Dropout":
+			if len(st.inputs) == 0 {
+				return st.opType
+			}
+			ref = st.inputs[0]
+			continue
+		default:
+			return st.opType
+		}
+	}
+	return ""
+}
+
 // Run executes the graph and returns the graph outputs. The caller owns the
 // returned tensors.
 func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {

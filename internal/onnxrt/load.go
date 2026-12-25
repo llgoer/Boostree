@@ -61,17 +61,18 @@ type step struct {
 
 // Model is a compiled, immutable ONNX subset model.
 type Model struct {
-	Producer   string
-	Opset      int64
-	NodeCount  int
-	inputs     []ValueInfo
-	outputs    []ValueInfo
-	inputKinds []InputKind
-	consts     []*Tensor
-	steps      []step
-	numSlots   int
-	outputRefs []inputRef
-	maxWork    int64
+	Producer     string
+	Opset        int64
+	NodeCount    int
+	inputs       []ValueInfo
+	outputs      []ValueInfo
+	inputKinds   []InputKind
+	consts       []*Tensor
+	steps        []step
+	numSlots     int
+	slotProducer []int
+	outputRefs   []inputRef
+	maxWork      int64
 }
 
 // LoadBytes parses and compiles an ONNX model.
@@ -329,17 +330,18 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 	// Infer input kinds (SparseField for index inputs, DenseFloat otherwise).
 	inputKinds := classifyInputKinds(inputs, pm.Graph.Nodes, constMap)
 	model := &Model{
-		Producer:   pm.ProducerName,
-		Opset:      opset,
-		NodeCount:  len(pm.Graph.Nodes),
-		inputs:     inputs,
-		outputs:    outputs,
-		inputKinds: inputKinds,
-		consts:     consts,
-		steps:      steps,
-		numSlots:   nextSlot,
-		outputRefs: outputRefs,
-		maxWork:    maxWork,
+		Producer:     pm.ProducerName,
+		Opset:        opset,
+		NodeCount:    len(pm.Graph.Nodes),
+		inputs:       inputs,
+		outputs:      outputs,
+		inputKinds:   inputKinds,
+		consts:       consts,
+		steps:        steps,
+		numSlots:     nextSlot,
+		slotProducer: slotProducer,
+		outputRefs:   outputRefs,
+		maxWork:      maxWork,
 	}
 	return model, nil
 }

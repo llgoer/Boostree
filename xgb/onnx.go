@@ -20,6 +20,7 @@ func LoadONNX(path string) (*Model, error) {
 	if err != nil {
 		return nil, withLoadErrorPath(path, err)
 	}
+	m.source = path
 	return m, nil
 }
 
@@ -1084,16 +1085,17 @@ func parseONNXModel(data []byte) (*Model, error) {
 					treeNode.opType, treeNode.name, n.opType, n.name)
 			}
 			treeNode = n
-		case "Identity", "Cast", "ZipMap":
+		case "Identity", "Cast", "ZipMap", "Reshape", "Flatten":
 			// Stateless wrapper / output formatting nodes; the tree output tensor
-			// semantics are preserved (ZipMap emits a map view of probabilities).
+			// semantics are preserved (ZipMap emits a map view of probabilities,
+			// Reshape/Flatten preserve row-major feature order).
 		case "Concat":
 			if len(n.inputs) != 1 {
 				return nil, fmt.Errorf("unsupported ONNX Concat node op_type=%q name=%q with %d inputs (only single-input pass-through Concat is supported)",
 					n.opType, n.name, len(n.inputs))
 			}
 		default:
-			return nil, fmt.Errorf("unsupported ONNX node op_type=%q name=%q (supported graph: one TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap or single-input Concat pass-through nodes)", n.opType, n.name)
+			return nil, fmt.Errorf("unsupported ONNX node op_type=%q name=%q (supported graph: one TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap/Reshape/Flatten or single-input Concat pass-through nodes)", n.opType, n.name)
 		}
 	}
 	if treeNode == nil {
@@ -1111,6 +1113,7 @@ func parseONNXModel(data []byte) (*Model, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s node %q: %w", treeNode.opType, treeNode.name, err)
 	}
+	m.format = FormatONNX
 	return m, nil
 }
 
@@ -1216,8 +1219,10 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		return nil, err
 	}
 	classLabelCount := 0
+	var classLabels []int64
 	if v, ok, _ := intAttr("classlabels_int64s"); ok {
 		classLabelCount = len(v)
+		classLabels = append([]int64(nil), v...)
 	}
 	if v, ok, _ := stringAttr("classlabels_strings"); ok && len(v) > classLabelCount {
 		classLabelCount = len(v)
@@ -1490,6 +1495,9 @@ func modelFromONNXClassifier(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		BaseScore:       baseScore,
 		Attributes:      attrsMap,
 		bestIteration:   -1,
+		format:          FormatONNX,
+		onnxTask:        "classifier",
+		classLabels:     classLabels,
 	}
 	return m, nil
 }
@@ -1887,6 +1895,8 @@ func modelFromONNXRegressor(node *onnxNode, graph *onnxGraph) (*Model, error) {
 		BaseScore:       baseScore,
 		Attributes:      attrsMap,
 		bestIteration:   -1,
+		format:          FormatONNX,
+		onnxTask:        "regressor",
 	}
 	return m, nil
 }
@@ -2443,6 +2453,8 @@ func modelFromONNXTreEnsemble(node *onnxNode, graph *onnxGraph) (*Model, error) 
 			"onnx_op":                 opType,
 		},
 		bestIteration: -1,
+		format:        FormatONNX,
+		onnxTask:      "ensemble",
 	}
 	return m, nil
 }

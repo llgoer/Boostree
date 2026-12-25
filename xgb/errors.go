@@ -87,7 +87,7 @@ func SupportOf(f Format) FormatSupport {
 			Level:   SupportStable,
 			Name:    "ONNX tree ensemble",
 			Summary: "TreeEnsemble / TreeEnsembleClassifier / TreeEnsembleRegressor plus stateless wrapper nodes",
-			Hint:    "supported graph: one TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap or single-input Concat; see docs/compatibility-matrix.md",
+			Hint:    "supported graph: one TreeEnsemble/TreeEnsembleClassifier/TreeEnsembleRegressor plus Identity/Cast/ZipMap/Reshape/Flatten or single-input Concat; see docs/compatibility-matrix.md",
 		}
 	default:
 		return FormatSupport{

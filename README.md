@@ -82,19 +82,22 @@ The repository provides three packages:
   - binary logistic, multiclass softmax, regression and multi-output models (multi-target / vector-leaf; `aggregate_function` supports `SUM` and `AVERAGE`)
   - `LEAF`, `BRANCH_LT`, `BRANCH_LEQ`, `BRANCH_GT`, `BRANCH_GTE`, `BRANCH_EQ` and `BRANCH_NEQ` nodes plus `BRANCH_MEMBER` with exact float `membership_values`, missing-value branch tracking; unknown node modes are rejected before tree construction
   - `*_as_tensor` attribute variants for `nodes_values`, `target_weights`, `class_weights` and `base_values`
-  - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view); unsupported nodes report the concrete `op_type` and node name
+  - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view; `Reshape`/`Flatten` preserve row-major feature order); unsupported nodes report the concrete `op_type` and node name
   - pure Go protobuf parsing, no ONNX Runtime dependency
 - DeepFM ONNX neural inference (`deepfm` package):
   - pure-Go ONNX subset executor (no cgo or ONNX Runtime): `Gather`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`, elementwise ops, `Clip`, `ReduceSum`/`ReduceMean`, `MatMul`, `Gemm`, `BatchNormalization` (eval), `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`, `Dropout` (eval), `Identity`/`Cast`/`Constant`
   - supports two-input (`x_cat` int64 + `x_num` float32) and single-input (`input_features` float32) DeepFM exports, dynamic batch, in-graph numeric standardization / PCA, prior logit shift
+  - explicit input/output contracts: `InputSpec` / `OutputSpec` / `ValidateFeatureLayout`, `PlattParams` / `ValidatePlatt` and `OutputSpec.CalibrateInPlace` (sigmoid for logit models, then Platt, each applied at most once)
   - (opset 17) exports are verified against ONNX Runtime within `1e-4`; optional `ApplyPlatt` / `ApplyPlattInPlace` helpers for post-ONNX calibration
 - Deployment, export, diagnostics and tooling:
   - actionable `xgb.LoadError` (format, support level, `hint:` line) and `xgb.SupportTable()`; hardened legacy `xgbin` parser with bounded string/slice/tree/node limits
-  - hot reload with `xgb.Reloadable` (atomic snapshot swap, failed reload keeps the previous model, concurrency-safe)
+  - model probing via `xgb.ProbeFile` / `xgb.ProbeBytes` (`ProbeReport`: format, support level, metadata, output/feature contracts, warnings, actionable `Reason`/`Hint`)
+  - explicit contracts: `Model.OutputSpec()` (`OutputKind`), `FeatureSpec` / `FeatureSchema` / `ValidateFeatureSchema` (`MissingPolicy=nan_only`), `ModelInfo`, `Format()`, `Source()`
+  - hot reload with `xgb.Reloadable` (atomic snapshot swap, failed reload keeps the previous model, concurrency-safe) plus `Snapshot()` / `LastError()` / `ReloadWithVersion` / `ReloadBytesWithVersion` for version and source observability
   - `Model.ExportXGBoostJSON[File]` and `Model.ExportONNX[File]` for scalar numeric tree models (DART weights and base-score inverses included)
   - `Model.QuantizeThresholds` (per-feature int8 affine thresholds, leaves unchanged) and `CheckQuantizedParity[WithGate]` parity gates
   - profiling (`ProfileWalk`, `ProfileDense`), structure stats (`TreeStats`), text/DOT dumps (`DumpText`, `DumpDOT`), `FeatureImportanceNamed` and `ExpectedValue`
-  - `cmd/compare` labeled evaluation with paired bootstrap; `cmd/xgb-inspect` JSON output, tree stats and feature importance
+  - `cmd/compare` labeled evaluation with paired bootstrap; `cmd/xgb-inspect` JSON output based on `ProbeReport` with tree stats and feature importance; `cmd/xgb-convert` for ONNX ↔ XGBoost JSON conversion with parity verification
 - Legacy XGBoost binary:
   - `gbtree`, `gblinear`, `dart`
   - multiclass and missing (`NaN`) values
@@ -232,6 +235,46 @@ model has a `best_iteration` attribute, the default iteration range is
 `PredictOptions{AllIterations: true}` or `IterationEnd` to override it, and
 `PredictOptions{OutputMargin: true}` to obtain raw margins.
 
+### Model probe, contracts and snapshots
+
+```go
+// Classify a model file without trial loading.
+report := xgb.ProbeFile("model.onnx")
+if !report.Supported {
+	log.Printf("unsupported: %s (hint: %s)", report.Reason, report.Hint)
+}
+for _, w := range report.Warnings {
+	log.Println("warning:", w)
+}
+
+model, err := xgb.Load("model.onnx")
+if err != nil {
+	panic(err)
+}
+
+// Dispatch on the explicit output contract instead of guessing output columns.
+if model.OutputSpec().Kind == xgb.OutputPositiveProbability {
+	p1 := make([]float32, model.OutputSpec().Groups)
+	if err := model.PredictOne(features, p1, xgb.PredictOptions{}); err != nil {
+		panic(err)
+	}
+}
+
+// Validate the serving feature layout (order, count and missing policy).
+if err := model.ValidateFeatureSchema(xgb.FeatureSchema{
+	Names:         []string{"feature_0", "feature_1"},
+	Types:         []string{"float", "float"},
+	MissingPolicy: xgb.MissingNaNOnly, // only NaN is missing; 0 is a real value
+}); err != nil {
+	panic(err)
+}
+
+info := model.Info() // Format, Source, Features, Output, NumTrees, Attributes, ...
+_ = info
+```
+
+`OutputSpec.Kind` is `positive_probability`, `class_probabilities`, `class_id`, `regression`, `multi_target` or `raw_margin` (for `binary:logitraw` / ONNX classifiers without post-processing); `OutputSpec.Groups` is the `Predict` width and `OutputSpec.RawGroups` is the `PredictRaw` width. `ProbeReport.Warnings` surfaces `best_iteration`, DART and `num_parallel_tree` caveats that may cause differences between native and ONNX models.
+
 ### Parallel, sparse and base-margin prediction
 
 ```go
@@ -291,7 +334,7 @@ if err != nil {
 }
 ```
 
-For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsemble` and `TreeEnsembleRegressor` return `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `TreeEnsemble` supports numeric branch modes and `BRANCH_MEMBER` (exact float set membership). `*_as_tensor` attributes are supported, and `Identity` / `Cast` / `ZipMap` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
+For ONNX `TreeEnsembleClassifier` binary logistic models, `Predict` returns the positive-class probability `p1` per row (matching the second column of the common ONNX `[batch, 2]` output). `TreeEnsemble` and `TreeEnsembleRegressor` return `n_targets` values per row; `aggregate_function` supports `SUM` / `AVERAGE`. `TreeEnsemble` supports numeric branch modes and `BRANCH_MEMBER` (exact float set membership). `*_as_tensor` attributes are supported, and `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` / single-input `Concat` wrapper nodes are accepted (`ZipMap` still returns the probability tensor view). Use `xgb.Load` / `xgb.LoadONNX` or `boostree.XGEnsembleFromFile` to auto-detect `.onnx`.
 
 ### DeepFM ONNX inference
 
@@ -321,27 +364,39 @@ func main() {
 		panic(err)
 	}
 
-	// Optional Platt calibration (a, b come from training metadata, not the ONNX graph).
-	prob := deepfm.ApplyPlatt(out, 0.8, -0.3)
-	fmt.Printf("prob: %f\n", prob[0])
+	// Optional Platt calibration: OutputSpec applies sigmoid (for logit models)
+	// and Platt calibration exactly once.
+	outSpec := model.OutputSpec()
+	if err := outSpec.CalibrateInPlace(out, &deepfm.PlattParams{A: 0.8, B: -0.3}); err != nil {
+		panic(err)
+	}
+	fmt.Printf("prob: %f\n", out[0])
 }
 ```
 
 Single-input exports (`input_features` float32 `[batch, fields+numerics]`) use a single `Float32Tensor` feed. `Predict` runs batch inference (with optional `PredictOptions.Workers`); `PredictOne` is the single-row path. Unknown categorical values are encoded as `-1` and clamped inside the model; in-graph numeric standardization/PCA and the prior logit shift match the training/export script (`testscripts/deepfm_train_export.py`).
 
+Model contracts: `model.InputSpec()` reports the layout (`two_input` or `single_input`), input names and static widths; `model.ValidateFeatureLayout(fields, numerics)` fails fast when the serving feature configuration does not match the model (for single-input models, `fields+numerics` must equal the flattened width). `model.OutputSpec()` detects `probability` (when the graph output is produced by `Sigmoid`, tracing through `Identity`/`Cast`/`Reshape`/`Squeeze`/`Unsqueeze`/`Flatten`/`Dropout`) or `logit`; `OutputSpec.CalibrateInPlace` converts scores to probabilities exactly once and applies optional `PlattParams` (`ValidatePlatt` checks finiteness).
+
 ### Hot reload, export, quantization and diagnostics
 
 ```go
-// Hot reload: predictions read one immutable snapshot; a failed reload keeps the old model.
+// Hot reload: predictions read one immutable snapshot; a failed reload keeps the old model
+// and records LastError. ReloadWithVersion records a caller-supplied version string.
 rm, err := xgb.NewReloadable("model.json", xgb.LoadOptions{})
 if err != nil {
 	panic(err)
 }
-if err := rm.Reload("model-v2.json"); err != nil {
-	// keep serving the previous model
+snap, err := rm.ReloadWithVersion("model-v2.json", "20261225-01")
+if err != nil {
+	// keep serving the previous model; rm.LastError() explains the failure
+	log.Printf("reload failed: %v", err)
 }
 out := make([]float32, rm.TransformedOutputGroups())
 _ = rm.PredictOne(input, out, xgb.PredictOptions{})
+cur := rm.Snapshot() // cur.Model, cur.Info, cur.Source, cur.Version, cur.LoadedAt, cur.LastError
+_ = snap
+_ = cur
 
 // Export: XGBoost 3.x JSON or ONNX tree ensemble (scalar numeric trees).
 if err := model.ExportXGBoostJSONFile("model.out.json"); err != nil {
@@ -392,9 +447,10 @@ DeepFM test scripts (no project configuration or external services required):
 - `python deepfm/testdata/gen_fixtures.py`: regenerate the Go test fixtures and golden outputs.
 
 Command-line tools:
-- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, tree depth/node/leaf stats, feature importance and support status.
+- `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, output/feature contracts, warnings, tree depth/node/leaf stats, feature importance and support status (support fields come from `xgb.ProbeBytesWithOptions`).
 - `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`: labeled evaluation with paired bootstrap.
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`: compare predictions against ONNX Runtime / Python reference output.
+- `go run ./cmd/xgb-convert -in model.onnx -out model.xgb.json -verify -data golden.tsv`: convert between ONNX tree ensembles and XGBoost JSON (`-to xgbjson|onnx`, default inferred from `-out`) and verify prediction parity on a sample dataset.
 
 ## Compatibility
 

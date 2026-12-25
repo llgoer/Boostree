@@ -93,8 +93,9 @@
 - 基于 tensor 的属性变体：`nodes_values_as_tensor`、`target_weights_as_tensor`、`class_weights_as_tensor`、`base_values_as_tensor`
 - `post_transform`：`NONE`、`LOGISTIC`、`SOFTMAX`（`PROBIT`、`SOFTMAX_ZERO` 拒绝）；`TreeEnsemble` 的整数编码与 ONNX Runtime 一致：`0=NONE`、`1=LOGISTIC`、`2=SOFTMAX`、`3=SOFTMAX_ZERO`、`4=PROBIT`（ONNX schema 文档中 `1/2` 的文字顺序与 ONNX Runtime 实际枚举相反，Boostree 选择与 ONNX Runtime 对齐以便影子对比）
 - 图包装节点：
-  - 支持无状态透传：`Identity`、`Cast`、`ZipMap`、单输入 `Concat`
+  - 支持无状态透传：`Identity`、`Cast`、`ZipMap`、`Reshape`、`Flatten`、单输入 `Concat`
   - `ZipMap` 仅作为输出格式包装；Boostree 仍返回概率张量视图，不返回 ONNX map 对象
+  - `Reshape` / `Flatten` 仅作为保持行主序特征顺序的透传包装
   - 多输入 `Concat` 拒绝
   - 未知图节点拒绝，并报出 `op_type` 与节点名
 - 输入/输出：纯 Go protobuf 解析，不依赖 ONNX Runtime
@@ -116,6 +117,8 @@
 | `TreeEnsembleClassifier` 多分类 softmax | 每行 `num_class` 个概率 |
 | `TreeEnsembleRegressor` | 每行 `n_targets` 个值，按 `post_transform` 转换 |
 | 含 `ZipMap` 包装 | 仍返回概率张量，不返回 map |
+
+`Model.OutputSpec()` 会把上述语义显式化：`TreeEnsembleClassifier`（`LOGISTIC`）与 `binary:logistic`/`reg:logistic` 为 `positive_probability`；`SOFTMAX` / `multi:softprob` 为 `class_probabilities`；`multi:softmax` 与 `binary:hinge` 为 `class_id`；回归为 `regression`；多目标/vector-leaf 为 `multi_target`；`binary:logitraw` 与无后处理的 ONNX 分类器为 `raw_margin`。ONNX 分类器的 `classlabels_int64s` 暴露在 `OutputSpec.ClassLabels`。
 
 ### 5.4 建议的导出方式
 
@@ -141,9 +144,14 @@
 - **不支持**：
   - 控制流（`If`/`Loop`/`Scan`）、训练/反向算子、自定义 domain/Function、external data、SparseTensor、字符串/序列/Map、FP16/BF16/量化类型；
   - `Where`、`Min`、`Max`、`Split`、`GatherElements`、`Expand`、`ConstantOfShape` 等扩展算子（后续阶段）。
+- **DeepFM 契约**：
+  - `Model.InputSpec()` 返回 `two_input` 或 `single_input`、输入名及静态宽度（`Fields` / `Numerics`）；
+  - `Model.ValidateFeatureLayout(fields, numerics)` 在加载后尽早校验线上类别字段数与数值维（单输入模型校验 `fields+numerics` 等于展平宽度）；
+  - `Model.OutputSpec()` 通过追踪图输出生产者（穿透 `Identity`/`Cast`/`Reshape`/`Squeeze`/`Unsqueeze`/`Flatten`/`Dropout`）识别 `probability`（输出为 `Sigmoid`）或 `logit`；
+  - `OutputSpec.CalibrateInPlace(scores, platt)` 保证“logit → sigmoid（如需）→ Platt”各只执行一次；`ValidatePlatt` 校验参数有限性。
 - **后处理**：
   - 模型输出已包含图内 `Sigmoid` 与 `prior_logit_shift`；
-  - Platt 校准参数（`meta.json` 的 `platt`）不包含在 ONNX 图内，Go 侧可用 `deepfm.ApplyPlatt` / `ApplyPlattInPlace` 按训练脚本公式后处理。
+  - Platt 校准参数（`meta.json` 的 `platt`）不包含在 ONNX 图内，Go 侧可用 `deepfm.PlattParams` / `OutputSpec.CalibrateInPlace`（或 `ApplyPlatt` / `ApplyPlattInPlace`）按训练脚本公式后处理。
 - **测试**：独立测试脚本 `testscripts/deepfm_train_export.py` 提供 DeepFM 训练/导出/ORT 校验（`python testscripts/deepfm_train_export.py`），`testscripts/deepfm_smoke_test.py` 端到端比对 Go `deepfm` 推理；`deepfm/testdata/gen_fixtures.py` 复用该脚本导出 two/single ONNX 与 ORT 黄金输出，`go test ./deepfm` 对齐容差 `1e-4`。
 
 ## 6. 跨格式语义差异
@@ -162,13 +170,17 @@
 ## 7. 接入工具
 
 - `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`
-  - 输出支持的格式、支持等级、booster、objective、特征数、类别数、目标数、树数、迭代数、`best_iteration`、输出组数、attributes、feature names/types、base score、树深度/节点/叶子统计，并判断当前版本是否支持该模型。
+  - 支持判定与契约字段来自 `xgb.ProbeBytesWithOptions`（`ProbeReport`），与库 API 一致；
+  - 输出支持的格式、支持等级、booster、objective、特征数、类别数、目标数、树数、迭代数、`best_iteration`、输出组数、`output`（`kind`/`groups`/`raw_groups`/`raw_transformer`/`class_labels`）、`features`（`num_features`/`names`/`types`/`missing_policy`）、`warnings`、attributes、feature names/types、base score、树深度/节点/叶子统计，并判断当前版本是否支持该模型。
 - `go run ./cmd/compare -models M1,M2[,...] -data eval.csv [-metric auc|logloss|rmse|mae|accuracy|mlogloss|brier] [-bootstrap 200] [-json]`
   - 带标签稠密 CSV/TSV（默认最后一列为标签，可用 `-label-col` 指定列名/序号），输出各模型指标与相对 baseline 的配对 Bootstrap 均值差、95% CI、胜率与 p 值。
 - `go run ./cmd/verify -model model.onnx -data features.tsv -ref reference.txt [-raw] [-tol 1e-5]`
   - 读取 dense TSV/CSV 或 libsvm 输入，与 onnxruntime/Python 导出的参考输出比较，输出 `max_abs_diff`、mismatch 数量，并在超差时返回非零退出码。
   - `-raw` 比较 raw margin；默认比较 transformed 输出。
   - libsvm 默认 1-based 列号，0-based 文件传 `-libsvm-zero-based`。
+- `go run ./cmd/xgb-convert -in MODEL -out PATH [-to xgbjson|onnx] [-verify -data golden.tsv] [-tol 1e-5] [-raw]`
+  - 在 ONNX 树集成与 XGBoost JSON 之间互转（`-to` 省略时按 `-out` 后缀推断，否则 `xgbjson`）；
+  - `-verify` 加载转换后的模型，在给定数据（dense TSV/CSV 或 libsvm）上与输入模型的预测对比，输出 `max_abs_diff` 与 mismatch 数量；验证时固定使用全部迭代（`AllIterations`）以消除 `best_iteration` 默认范围差异。
 
 ## 7.1 导出、量化与错误契约
 
@@ -177,6 +189,9 @@
 - `Model.ExportONNX[File]` 输出 `TreeEnsembleRegressor` / `TreeEnsembleClassifier`；支持恒等、`binary:logitraw`、`binary:logistic`/`reg:logistic`、`multi:softprob`/`multi:softmax`（softmax 导出为概率分类器）；拒绝 gblinear、vector-leaf、类别/成员分裂与 nonlinear 目标。
 - `Model.QuantizeThresholds` 按特征对数值阈值做 int8 仿射量化（叶子不变，类别/EQ/NE 跳过）；用 `CheckQuantizedParity[WithGate]` 与 `StrictQuantizeGate()`/`DefaultQuantizeGate()` 验证精度影响。当前紧凑 arena 不会因该 API 降低内存占用。
 - `xgb.Reloadable` 提供原子热更新：`Reload`/`ReloadBytes` 失败时保留旧模型；预测方法均基于单次快照。
+- `xgb.ProbeFile` / `ProbeBytes` / `ProbeBytesWithOptions` 返回 `ProbeReport`：无法解析或不支持时 `Supported=false`，仍尽量给出 `Format`/`SupportLevel`、`Reason`（含不支持节点的 `op_type`/节点名）与 `Hint`；`Warnings` 列出 `best_iteration`、DART、`num_parallel_tree` 等跨格式注意项。
+- `Model.FeatureSpec()` + `FeatureSchema` / `Model.ValidateFeatureSchema` 校验特征数量、名称与类型顺序；`MissingPolicy=nan_only` 明确只有 `NaN` 是 missing，数值 `0` 不会被改写为 `NaN`。
+- `Reloadable.Snapshot()` / `LastError()` / `ReloadWithVersion` / `ReloadBytesWithVersion` 记录 `Model`、`Info`、`Source`、`Version`、`LoadedAt` 与最近一次失败原因；失败 reload 不覆盖当前快照。
 
 ## 8. 迁移与发布说明
 
