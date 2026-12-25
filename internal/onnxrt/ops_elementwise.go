@@ -5,11 +5,11 @@ import (
 	"math"
 )
 
-func contiguousStrides(shape []int) []int {
+func (w *workspace) contiguousStrides(shape []int) []int {
 	if len(shape) == 0 {
 		return nil
 	}
-	st := make([]int, len(shape))
+	st := w.allocInts(len(shape))
 	s := 1
 	for i := len(shape) - 1; i >= 0; i-- {
 		st[i] = s
@@ -30,13 +30,16 @@ func shapesEqual(a, b []int) bool {
 	return true
 }
 
-func broadcastShape(a, b []int) ([]int, error) {
+func (w *workspace) broadcastShape(a, b []int) ([]int, error) {
 	ra, rb := len(a), len(b)
 	r := ra
 	if rb > r {
 		r = rb
 	}
-	out := make([]int, r)
+	if r == 0 {
+		return nil, nil
+	}
+	out := w.allocInts(r)
 	for i := 0; i < r; i++ {
 		ia := i - (r - ra)
 		ib := i - (r - rb)
@@ -61,14 +64,14 @@ func broadcastShape(a, b []int) ([]int, error) {
 	return out, nil
 }
 
-func broadcastStrides(shape, outShape []int) ([]int, error) {
+func (w *workspace) broadcastStrides(shape, outShape []int) ([]int, error) {
 	outRank := len(outShape)
 	off := outRank - len(shape)
 	if off < 0 {
 		return nil, fmt.Errorf("shape %v has higher rank than output %v", shape, outShape)
 	}
-	base := contiguousStrides(shape)
-	st := make([]int, outRank)
+	base := w.contiguousStrides(shape)
+	st := w.allocInts(outRank)
 	for i := 0; i < outRank; i++ {
 		if i < off {
 			st[i] = 0
@@ -87,32 +90,21 @@ func broadcastStrides(shape, outShape []int) ([]int, error) {
 	return st, nil
 }
 
-func walkBroadcast(outShape, stA, stB []int, fn func(pos, offA, offB int)) {
-	n := shapeNumel(outShape)
-	if n <= 0 {
-		return
-	}
-	r := len(outShape)
-	if r == 0 {
-		fn(0, 0, 0)
-		return
-	}
-	coords := make([]int, r)
-	offA, offB := 0, 0
-	for pos := 0; pos < n; pos++ {
-		fn(pos, offA, offB)
-		for d := r - 1; d >= 0; d-- {
-			coords[d]++
-			offA += stA[d]
-			offB += stB[d]
-			if coords[d] < outShape[d] {
-				break
-			}
-			coords[d] = 0
-			offA -= stA[d] * outShape[d]
-			offB -= stB[d] * outShape[d]
+// advanceBroadcast advances row-major coordinates and the corresponding input
+// offsets. It returns the updated offsets without allocating.
+func advanceBroadcast(coords, shape, stA, stB []int, offA, offB int) (int, int) {
+	for d := len(shape) - 1; d >= 0; d-- {
+		coords[d]++
+		offA += stA[d]
+		offB += stB[d]
+		if coords[d] < shape[d] {
+			break
 		}
+		coords[d] = 0
+		offA -= stA[d] * shape[d]
+		offB -= stB[d] * shape[d]
 	}
+	return offA, offB
 }
 
 func applyBinaryFloat(op string, a, b float32) float32 {
@@ -132,14 +124,14 @@ func applyBinaryFloat(op string, a, b float32) float32 {
 	}
 }
 
-func evalBinaryElementwise(op string, a, b *Tensor) (*Tensor, error) {
+func evalBinaryElementwise(w *workspace, op string, a, b *Tensor) (*Tensor, error) {
 	if a == nil || b == nil {
 		return nil, fmt.Errorf("op %s requires two inputs", op)
 	}
 	if a.DType != b.DType {
 		if op == "Pow" && a.DType == Float32 && (b.DType == Int64 || b.DType == Int32) {
 			var err error
-			b, err = castTensor(b, Float32)
+			b, err = castTensor(w, b, Float32)
 			if err != nil {
 				return nil, err
 			}
@@ -147,14 +139,14 @@ func evalBinaryElementwise(op string, a, b *Tensor) (*Tensor, error) {
 			return nil, fmt.Errorf("op %s dtype mismatch: %s vs %s", op, a.DType, b.DType)
 		}
 	}
-	outShape, err := broadcastShape(a.Shape, b.Shape)
+	outShape, err := w.broadcastShape(a.Shape, b.Shape)
 	if err != nil {
 		return nil, err
 	}
 	if op == "Pow" && a.DType != Float32 {
 		return nil, fmt.Errorf("Pow is only supported for float32 tensors (got %s)", a.DType)
 	}
-	out, err := newTensor(a.DType, outShape)
+	out, err := w.newTensor(a.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -213,27 +205,29 @@ func evalBinaryElementwise(op string, a, b *Tensor) (*Tensor, error) {
 		}
 		return out, nil
 	}
-	stA, err := broadcastStrides(a.Shape, outShape)
+	stA, err := w.broadcastStrides(a.Shape, outShape)
 	if err != nil {
 		return nil, err
 	}
-	stB, err := broadcastStrides(b.Shape, outShape)
+	stB, err := w.broadcastStrides(b.Shape, outShape)
 	if err != nil {
 		return nil, err
 	}
-	var loopErr error
+	coords := w.allocIntsZero(len(outShape))
+	oa, ob := 0, 0
 	switch a.DType {
 	case Float32:
 		ad, bd, od := a.F32, b.F32, out.F32
-		walkBroadcast(outShape, stA, stB, func(pos, oa, ob int) {
+		for pos := 0; pos < n; pos++ {
 			od[pos] = applyBinaryFloat(op, ad[oa], bd[ob])
-		})
+			if pos+1 == n {
+				break
+			}
+			oa, ob = advanceBroadcast(coords, outShape, stA, stB, oa, ob)
+		}
 	case Int64:
 		ad, bd, od := a.I64, b.I64, out.I64
-		walkBroadcast(outShape, stA, stB, func(pos, oa, ob int) {
-			if loopErr != nil {
-				return
-			}
+		for pos := 0; pos < n; pos++ {
 			av, bv := ad[oa], bd[ob]
 			var v int64
 			switch op {
@@ -245,19 +239,19 @@ func evalBinaryElementwise(op string, a, b *Tensor) (*Tensor, error) {
 				v = av * bv
 			case "Div":
 				if bv == 0 {
-					loopErr = fmt.Errorf("integer division by zero")
-					return
+					return nil, fmt.Errorf("integer division by zero")
 				}
 				v = av / bv
 			}
 			od[pos] = v
-		})
+			if pos+1 == n {
+				break
+			}
+			oa, ob = advanceBroadcast(coords, outShape, stA, stB, oa, ob)
+		}
 	case Int32:
 		ad, bd, od := a.I32, b.I32, out.I32
-		walkBroadcast(outShape, stA, stB, func(pos, oa, ob int) {
-			if loopErr != nil {
-				return
-			}
+		for pos := 0; pos < n; pos++ {
 			av, bv := ad[oa], bd[ob]
 			var v int32
 			switch op {
@@ -269,25 +263,27 @@ func evalBinaryElementwise(op string, a, b *Tensor) (*Tensor, error) {
 				v = av * bv
 			case "Div":
 				if bv == 0 {
-					loopErr = fmt.Errorf("integer division by zero")
-					return
+					return nil, fmt.Errorf("integer division by zero")
 				}
 				v = av / bv
 			}
 			od[pos] = v
-		})
+			if pos+1 == n {
+				break
+			}
+			oa, ob = advanceBroadcast(coords, outShape, stA, stB, oa, ob)
+		}
 	}
-	return out, loopErr
+	return out, nil
 }
 
 func scalarFloat64(t *Tensor) (float64, error) {
 	if t == nil || t.Numel() != 1 {
-		return 0, fmt.Errorf("expected scalar tensor, got %d elements", func() int {
-			if t == nil {
-				return 0
-			}
-			return t.Numel()
-		}())
+		n := 0
+		if t != nil {
+			n = t.Numel()
+		}
+		return 0, fmt.Errorf("expected scalar tensor, got %d elements", n)
 	}
 	switch t.DType {
 	case Float32:
@@ -317,12 +313,11 @@ func scalarInt64(t *Tensor) (int64, error) {
 	}
 }
 
-func evalClip(st *step, ins []*Tensor) (*Tensor, error) {
-	var x *Tensor
+func evalClip(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("Clip requires input")
 	}
-	x = ins[0]
+	x := ins[0]
 	var minT, maxT *Tensor
 	if len(ins) > 1 && ins[1] != nil {
 		minT = ins[1]
@@ -371,11 +366,13 @@ func evalClip(st *step, ins []*Tensor) (*Tensor, error) {
 	if minSet && maxSet && minF > maxF {
 		return nil, fmt.Errorf("Clip min %v > max %v", minF, maxF)
 	}
-	out := &Tensor{DType: x.DType, Shape: append([]int(nil), x.Shape...)}
+	out, err := w.newTensor(x.DType, x.Shape)
+	if err != nil {
+		return nil, err
+	}
 	n := x.Numel()
 	switch x.DType {
 	case Float32:
-		out.F32 = make([]float32, n)
 		for i := 0; i < n; i++ {
 			v := x.F32[i]
 			if minSet && float64(v) < minF {
@@ -387,7 +384,6 @@ func evalClip(st *step, ins []*Tensor) (*Tensor, error) {
 			out.F32[i] = v
 		}
 	case Int64:
-		out.I64 = make([]int64, n)
 		for i := 0; i < n; i++ {
 			v := x.I64[i]
 			if minSet && v < minI {
@@ -399,7 +395,6 @@ func evalClip(st *step, ins []*Tensor) (*Tensor, error) {
 			out.I64[i] = v
 		}
 	case Int32:
-		out.I32 = make([]int32, n)
 		for i := 0; i < n; i++ {
 			v := int64(x.I32[i])
 			if minSet && v < minI {
@@ -416,11 +411,19 @@ func evalClip(st *step, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
-func evalUnaryFloat(op string, alpha float32, x *Tensor) (*Tensor, error) {
+func evalUnaryFloat(w *workspace, op string, alpha float32, x *Tensor) (*Tensor, error) {
 	if x == nil || x.DType != Float32 {
 		return nil, fmt.Errorf("%s requires float32 input", op)
 	}
-	out := &Tensor{DType: Float32, Shape: append([]int(nil), x.Shape...), F32: make([]float32, x.Numel())}
+	switch op {
+	case "Relu", "Sigmoid", "Tanh", "LeakyRelu", "Erf", "HardSwish", "Swish", "Mish", "Softplus":
+	default:
+		return nil, fmt.Errorf("unsupported unary op %s", op)
+	}
+	out, err := w.newTensor(Float32, x.Shape)
+	if err != nil {
+		return nil, err
+	}
 	switch op {
 	case "Relu":
 		for i, v := range x.F32 {
@@ -444,8 +447,32 @@ func evalUnaryFloat(op string, alpha float32, x *Tensor) (*Tensor, error) {
 			}
 			out.F32[i] = v
 		}
-	default:
-		return nil, fmt.Errorf("unsupported unary op %s", op)
+	case "Erf":
+		for i, v := range x.F32 {
+			out.F32[i] = float32(math.Erf(float64(v)))
+		}
+	case "HardSwish":
+		for i, v := range x.F32 {
+			t := v + 3
+			if t < 0 {
+				t = 0
+			} else if t > 6 {
+				t = 6
+			}
+			out.F32[i] = v * t / 6
+		}
+	case "Swish":
+		for i, v := range x.F32 {
+			out.F32[i] = v * sigmoid32(v)
+		}
+	case "Mish":
+		for i, v := range x.F32 {
+			out.F32[i] = float32(float64(v) * math.Tanh(softplusF64(float64(v))))
+		}
+	case "Softplus":
+		for i, v := range x.F32 {
+			out.F32[i] = float32(softplusF64(float64(v)))
+		}
 	}
 	return out, nil
 }
@@ -459,50 +486,50 @@ func sigmoid32(v float32) float32 {
 	return float32(e / (1 + e))
 }
 
-func castTensor(x *Tensor, target DType) (*Tensor, error) {
+func castTensor(w *workspace, x *Tensor, target DType) (*Tensor, error) {
 	if x == nil {
 		return nil, fmt.Errorf("Cast requires input")
 	}
 	if x.DType == target {
-		return x.view(x.Shape)
+		return w.view(x, x.Shape)
 	}
-	out := &Tensor{DType: target, Shape: append([]int(nil), x.Shape...)}
+	out, err := w.newTensor(target, x.Shape)
+	if err != nil {
+		return nil, err
+	}
 	n := x.Numel()
 	switch target {
 	case Float32:
-		out.F32 = make([]float32, n)
 		switch x.DType {
 		case Int64:
-			for i, v := range x.I64 {
-				out.F32[i] = float32(v)
+			for i := 0; i < n; i++ {
+				out.F32[i] = float32(x.I64[i])
 			}
 		case Int32:
-			for i, v := range x.I32 {
-				out.F32[i] = float32(v)
+			for i := 0; i < n; i++ {
+				out.F32[i] = float32(x.I32[i])
 			}
 		}
 	case Int64:
-		out.I64 = make([]int64, n)
 		switch x.DType {
 		case Float32:
-			for i, v := range x.F32 {
-				out.I64[i] = float32ToInt64(v)
+			for i := 0; i < n; i++ {
+				out.I64[i] = float32ToInt64(x.F32[i])
 			}
 		case Int32:
-			for i, v := range x.I32 {
-				out.I64[i] = int64(v)
+			for i := 0; i < n; i++ {
+				out.I64[i] = int64(x.I32[i])
 			}
 		}
 	case Int32:
-		out.I32 = make([]int32, n)
 		switch x.DType {
 		case Float32:
-			for i, v := range x.F32 {
-				out.I32[i] = int32(float32ToInt64(v))
+			for i := 0; i < n; i++ {
+				out.I32[i] = int32(float32ToInt64(x.F32[i]))
 			}
 		case Int64:
-			for i, v := range x.I64 {
-				out.I32[i] = int32(v)
+			for i := 0; i < n; i++ {
+				out.I32[i] = int32(x.I64[i])
 			}
 		}
 	}

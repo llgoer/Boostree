@@ -57,6 +57,10 @@ type step struct {
 	rawInputs   []string
 	outputs     []int // slot ids, only for non-empty output names
 	outputNames []string
+	// precompA/precompB hold folded BatchNormalization scale/offset vectors
+	// when all parameters are constant initializers.
+	precompA []float32
+	precompB []float32
 }
 
 // Model is a compiled, immutable ONNX subset model.
@@ -70,6 +74,7 @@ type Model struct {
 	consts       []*Tensor
 	steps        []step
 	numSlots     int
+	maxInputs    int
 	slotProducer []int
 	outputRefs   []inputRef
 	maxWork      int64
@@ -316,6 +321,13 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 	if err := validateModelStatic(steps, inputs, consts, nextSlot); err != nil {
 		return nil, err
 	}
+	precomputeBatchNorm(steps, consts)
+	maxInputs := 0
+	for i := range steps {
+		if len(steps[i].inputs) > maxInputs {
+			maxInputs = len(steps[i].inputs)
+		}
+	}
 
 	// Resolve graph outputs.
 	outputRefs := make([]inputRef, len(pm.Graph.Outputs))
@@ -339,6 +351,7 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 		consts:       consts,
 		steps:        steps,
 		numSlots:     nextSlot,
+		maxInputs:    maxInputs,
 		slotProducer: slotProducer,
 		outputRefs:   outputRefs,
 		maxWork:      maxWork,
@@ -421,10 +434,11 @@ func validateNodeShape(pn onnxproto.Node) error {
 	case "Gather", "Concat", "Reshape", "Shape", "Squeeze", "Unsqueeze", "Slice",
 		"Mul", "Add", "Sub", "Div", "Pow", "Clip", "ReduceSum", "ReduceMean",
 		"MatMul", "Gemm", "BatchNormalization", "Relu", "Sigmoid", "Tanh",
-		"LeakyRelu", "Dropout", "Identity", "Cast", "Flatten", "Transpose", "Constant":
+		"LeakyRelu", "Dropout", "Identity", "Cast", "Flatten", "Transpose", "Constant",
+		"Softmax", "LogSoftmax", "Min", "Max", "GatherElements", "Expand", "Split",
+		"LayerNormalization", "Gelu", "Erf", "HardSwish", "Swish", "Mish", "Softplus", "Tile":
 		// supported below
-	case "Where", "Min", "Max", "GatherElements", "Expand", "ConstantOfShape", "Split",
-		"ReduceProd", "ReduceMax", "ReduceMin", "LayerNormalization", "Gelu", "Swish", "Mish":
+	case "Where", "ConstantOfShape", "ReduceProd", "ReduceMax", "ReduceMin":
 		return fmt.Errorf("unsupported ONNX op_type=%q name=%q (not in Boostree DeepFM subset)", op, pn.Name)
 	default:
 		return fmt.Errorf("unsupported ONNX op_type=%q name=%q (not in Boostree DeepFM subset)", op, pn.Name)
@@ -448,6 +462,12 @@ func validateNodeShape(pn onnxproto.Node) error {
 		"Cast":               {"to": true},
 		"Flatten":            {"axis": true},
 		"Transpose":          {"perm": true},
+		"Softmax":            {"axis": true},
+		"LogSoftmax":         {"axis": true},
+		"GatherElements":     {"axis": true},
+		"Split":              {"axis": true, "split": true, "num_outputs": true},
+		"LayerNormalization": {"axis": true, "epsilon": true, "stash_type": true},
+		"Gelu":               {"approximate": true},
 	}
 	if allow, ok := allowedAttrs[op]; ok {
 		for name := range pn.Attrs {

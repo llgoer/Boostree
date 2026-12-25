@@ -24,6 +24,10 @@
 - DeepFM 契约（`deepfm`）：
   - 新增 `Model.InputSpec()`（`InputLayout`：`two_input` / `single_input`，输入名与静态宽度）与 `Model.ValidateFeatureLayout(fields, numerics)`。
   - 新增 `Model.OutputSpec()`（`DeepFMOutputKind`：`probability` / `logit`，通过追踪图输出生产者并穿透无状态包装节点识别）、`PlattParams`、`ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`，保证 sigmoid（如为 logit 模型）与 Platt 校准各只执行一次。
+- DeepFM 推理性能与算子覆盖：
+  - `internal/onnxrt` 改为基于池化 `workspace` 执行（float32/int64/int32 数据与 int 元数据的 bump arena、可复用张量头、按次复用的 slot/输入/输出切片），并在加载期折叠常量 `BatchNormalization` 的 scale/offset；`deepfm.PredictOne`/`Predict` 复用输入编码 scratch，`PredictInto` 避免返回 shape 的分配。
+  - DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op、0 allocs/op`（原来是 ~10 KB、293 allocs/op）；参考机器上 `PredictOne` 延迟由 ~32 µs 降至 ~12–16 µs（并行 ~4 µs）。
+  - 新增常见 DeepFM/神经算子：`Softmax`、`LogSoftmax`、`Min`、`Max`、`Expand`、`Tile`、`Split`（split sizes 输入/属性/`num_outputs`）、`GatherElements`、`LayerNormalization`（1 或 3 输出）、`Gelu`（`none`/`tanh`）、`Erf`、`HardSwish`、`Swish`、`Mish`、`Softplus`；新增 fixture 与 ORT 黄金输出位于 `deepfm/testdata/extra_*`（`gen_extra_ops.py`）。
 - ONNX 支持扩展：
   - 新增 `TreeEnsemble`（ai.onnx.ml opset 5），支持数值比较模式、基于精确浮点 `membership_values` 的 `BRANCH_MEMBER`、缺失值路由、`SUM` / `AVERAGE` 聚合、多目标输出与后处理。
   - 新增 `TreeEnsembleRegressor`，支持单输出、多输出（多 target / vector-leaf）及 `SUM` / `AVERAGE` 聚合。

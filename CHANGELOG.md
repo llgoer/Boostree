@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - DeepFM contracts (`deepfm`):
   - `Model.InputSpec()` (`InputLayout`: `two_input` / `single_input`, names and static widths) and `Model.ValidateFeatureLayout(fields, numerics)`.
   - `Model.OutputSpec()` (`DeepFMOutputKind`: `probability` / `logit`, inferred from the graph output producer tracing through stateless wrappers), `PlattParams`, `ValidatePlatt`, and `OutputSpec.CalibrateInPlace` to apply sigmoid (for logit models) and Platt calibration exactly once.
+- DeepFM inference performance and operator coverage:
+  - `internal/onnxrt` executes graphs with a pooled `workspace` (typed bump arenas for float32/int64/int32 data and int metadata, reusable tensor headers, per-call slot/input/output slices) and folds constant `BatchNormalization` scale/offset vectors at load time; `deepfm.PredictOne`/`Predict` reuse feed-encoding scratch and `PredictInto` avoids shape-result allocations.
+  - On the DeepFM fixtures `PredictOne`/`Predict` now report `0 B/op, 0 allocs/op` after warmup (was ~10 KB and 293 allocs/op); `PredictOne` latency dropped from ~32 µs to ~12–16 µs on the reference machine (parallel ~4 µs).
+  - Added common DeepFM/neural operators: `Softmax`, `LogSoftmax`, `Min`, `Max`, `Expand`, `Tile`, `Split` (split sizes input/attribute/`num_outputs`), `GatherElements`, `LayerNormalization` (1 or 3 outputs), `Gelu` (`none`/`tanh`), `Erf`, `HardSwish`, `Swish`, `Mish`, `Softplus`; new fixtures and ORT golden outputs in `deepfm/testdata/extra_*` (`gen_extra_ops.py`).
 - ONNX support extensions:
   - `TreeEnsemble` (ai.onnx.ml opset 5) with numeric branch modes, `BRANCH_MEMBER` exact float `membership_values`, missing-value routing, `SUM` / `AVERAGE` aggregation, multi-target output and post transforms.
   - `TreeEnsembleRegressor` with single/multi-output (multi-target / vector-leaf) models and `SUM` / `AVERAGE` aggregation.

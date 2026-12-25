@@ -85,7 +85,8 @@ The repository provides three packages:
   - stateless wrapper nodes `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` and single-input `Concat` are accepted (`ZipMap` still returns the tree probability tensor view; `Reshape`/`Flatten` preserve row-major feature order); unsupported nodes report the concrete `op_type` and node name
   - pure Go protobuf parsing, no ONNX Runtime dependency
 - DeepFM ONNX neural inference (`deepfm` package):
-  - pure-Go ONNX subset executor (no cgo or ONNX Runtime): `Gather`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`, elementwise ops, `Clip`, `ReduceSum`/`ReduceMean`, `MatMul`, `Gemm`, `BatchNormalization` (eval), `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`, `Dropout` (eval), `Identity`/`Cast`/`Constant`
+  - pure-Go ONNX subset executor (no cgo or ONNX Runtime): `Gather`/`GatherElements`, `Concat`, `Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`/`Expand`/`Tile`, `Split`, elementwise `Add`/`Sub`/`Mul`/`Div`/`Pow`/`Min`/`Max`, `Clip`, `ReduceSum`/`ReduceMean`, `Softmax`/`LogSoftmax`, `MatMul`, `Gemm`, `BatchNormalization` (eval), `Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`/`Gelu`/`Erf`/`HardSwish`/`Swish`/`Mish`/`Softplus`, `Dropout` (eval), `LayerNormalization`, `Identity`/`Cast`/`Constant`
+  - workspace arenas and tensor/scratch pooling with load-time `BatchNormalization` scale/offset folding: `PredictOne`/`Predict` are allocation-free after warmup (0 B/op, 0 allocs/op on the DeepFM fixtures) and single-row inference is about half the latency of the previous per-op allocation path
   - supports two-input (`x_cat` int64 + `x_num` float32) and single-input (`input_features` float32) DeepFM exports, dynamic batch, in-graph numeric standardization / PCA, prior logit shift
   - explicit input/output contracts: `InputSpec` / `OutputSpec` / `ValidateFeatureLayout`, `PlattParams` / `ValidatePlatt` and `OutputSpec.CalibrateInPlace` (sigmoid for logit models, then Platt, each applied at most once)
   - (opset 17) exports are verified against ONNX Runtime within `1e-4`; optional `ApplyPlatt` / `ApplyPlattInPlace` helpers for post-ONNX calibration
@@ -445,6 +446,7 @@ DeepFM test scripts (no project configuration or external services required):
 - `python testscripts/deepfm_train_export.py`: train a small synthetic DeepFM, export two-input/single-input ONNX and verify against ONNX Runtime.
 - `python testscripts/deepfm_smoke_test.py`: end-to-end comparison of the Go `deepfm` package (batch, `PredictOne`, Platt) against ONNX Runtime.
 - `python deepfm/testdata/gen_fixtures.py`: regenerate the Go test fixtures and golden outputs.
+- `python deepfm/testdata/gen_extra_ops.py`: regenerate the extended-operator fixtures (`extra_*.onnx`, `extra_ops.json`) and ONNX Runtime golden outputs.
 
 Command-line tools:
 - `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`: inspect format, metadata, `best_iteration`, output/feature contracts, warnings, tree depth/node/leaf stats, feature importance and support status (support fields come from `xgb.ProbeBytesWithOptions`).
@@ -525,16 +527,19 @@ Single thread:
   Python preprocessors are unsupported and return explicit errors. Categorical
   inference uses the pickled `OrdinalEncoder` categories.
 - DeepFM inference supports ONNX models whose graphs stay within the documented
-  operator subset (opset 17 verified): `Gather`, `Concat`, `Reshape` / `Shape` /
-  `Slice` / `Squeeze` / `Unsqueeze` / `Flatten` / `Transpose`, elementwise
-  `Add` / `Sub` / `Mul` / `Div` / `Pow`, `Clip`, `ReduceSum` / `ReduceMean`,
-  `MatMul`, `Gemm`, eval-mode `BatchNormalization` / `Dropout`, `Relu` /
-  `Sigmoid` / `Tanh` / `LeakyRelu`, `Identity` / `Cast` / `Constant`. Models must
+  operator subset: `Gather` / `GatherElements`, `Concat`, `Reshape` / `Shape` /
+  `Slice` / `Squeeze` / `Unsqueeze` / `Flatten` / `Transpose` / `Expand` / `Tile`,
+  `Split`, elementwise `Add` / `Sub` / `Mul` / `Div` / `Pow` / `Min` / `Max`,
+  `Clip`, `ReduceSum` / `ReduceMean`, `Softmax` / `LogSoftmax`, `MatMul`,
+  `Gemm`, eval-mode `BatchNormalization` / `Dropout`, `Relu` / `Sigmoid` /
+  `Tanh` / `LeakyRelu` / `Gelu` / `Erf` / `HardSwish` / `Swish` / `Mish` /
+  `Softplus`, `LayerNormalization`, `Identity` / `Cast` / `Constant`. Models must
   have exactly one float32 output. Training-mode `BatchNormalization` / `Dropout`,
-  control flow, custom domains, external data and `Where` / `Min` / `Max` /
-  `Split` / `GatherElements` are rejected with the concrete node name. `.pt`
-  checkpoints are not loaded directly; export to ONNX first. Platt parameters
-  are not embedded in the ONNX graph and must be applied via `deepfm.ApplyPlatt`.
+  control flow, custom domains, external data, `Where`, `ConstantOfShape` and
+  `ReduceProd`/`ReduceMax`/`ReduceMin` are rejected with the concrete node name.
+  `.pt` checkpoints are not loaded directly; export to ONNX first. Platt
+  parameters are not embedded in the ONNX graph and must be applied via
+  `deepfm.ApplyPlatt`, `deepfm.PlattParams` or `OutputSpec.CalibrateInPlace`.
 - `xgb.LoadError` and support levels apply to the `xgb` package (root loaders pass through `*xgb.LoadError` for modern JSON/UBJSON/ONNX models; legacy binary errors remain plain errors).
 - Export boundaries: `ExportONNX` supports scalar numeric trees for identity/`binary:logitraw`, logistic (`binary:logistic` / `reg:logistic`) and softmax objectives; gblinear, vector-leaf, categorical/membership splits and nonlinear objectives (exponential, hinge, squaredlog1p, quantile/expectile) are rejected. `ExportXGBoostJSON` rejects vector-leaf trees, `split_type=2` membership sets and comparison operators other than `<`/`<=` (and rewrites `<=` thresholds to strict `<` via nextafter).
 - Threshold quantization rounds numeric thresholds to `levels+1` affine levels per feature and stores dequantized float32 values; leaf values are untouched and categorical/EQ/NE nodes are skipped. In the current compact arena layout this does not reduce memory footprint, so use the parity gate to validate any accuracy tradeoff.

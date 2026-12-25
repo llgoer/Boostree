@@ -28,6 +28,8 @@ func normalizeInsertAxis(axis int64, outRank int) (int, error) {
 	return a, nil
 }
 
+// intValues is the load-time/static helper that returns integer tensor values.
+// Inference-time ops use workspace.intValues to avoid copying.
 func intValues(t *Tensor) ([]int64, error) {
 	if t == nil {
 		return nil, fmt.Errorf("nil integer tensor")
@@ -46,7 +48,7 @@ func intValues(t *Tensor) ([]int64, error) {
 	}
 }
 
-func evalGather(st *step, ins []*Tensor) (*Tensor, error) {
+func evalGather(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
 		return nil, fmt.Errorf("Gather requires data and indices inputs")
 	}
@@ -75,11 +77,25 @@ func evalGather(st *step, ins []*Tensor) (*Tensor, error) {
 		inner *= d
 	}
 	indicesCount := indices.Numel()
-	outShape := make([]int, 0, len(data.Shape)-1+len(indices.Shape))
-	outShape = append(outShape, data.Shape[:axis]...)
-	outShape = append(outShape, indices.Shape...)
-	outShape = append(outShape, data.Shape[axis+1:]...)
-	out, err := newTensor(data.DType, outShape)
+	outRank := len(data.Shape) - 1 + len(indices.Shape)
+	var outShape []int
+	if outRank > 0 {
+		outShape = w.allocInts(outRank)
+		n := 0
+		for _, d := range data.Shape[:axis] {
+			outShape[n] = d
+			n++
+		}
+		for _, d := range indices.Shape {
+			outShape[n] = d
+			n++
+		}
+		for _, d := range data.Shape[axis+1:] {
+			outShape[n] = d
+			n++
+		}
+	}
+	out, err := w.newTensor(data.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -87,16 +103,6 @@ func evalGather(st *step, ins []*Tensor) (*Tensor, error) {
 	// and output.
 	if outer == 0 || indicesCount == 0 || inner == 0 {
 		return out, nil
-	}
-	copySeg := func(dst, src, n int) {
-		switch data.DType {
-		case Float32:
-			copy(out.F32[dst:dst+n], data.F32[src:src+n])
-		case Int32:
-			copy(out.I32[dst:dst+n], data.I32[src:src+n])
-		case Int64:
-			copy(out.I64[dst:dst+n], data.I64[src:src+n])
-		}
 	}
 	for o := 0; o < outer; o++ {
 		for j := 0; j < indicesCount; j++ {
@@ -115,13 +121,20 @@ func evalGather(st *step, ins []*Tensor) (*Tensor, error) {
 			seg := inner
 			dst := (o*indicesCount + j) * seg
 			src := (o*dimAxis + int(idx)) * seg
-			copySeg(dst, src, seg)
+			switch data.DType {
+			case Float32:
+				copy(out.F32[dst:dst+seg], data.F32[src:src+seg])
+			case Int32:
+				copy(out.I32[dst:dst+seg], data.I32[src:src+seg])
+			case Int64:
+				copy(out.I64[dst:dst+seg], data.I64[src:src+seg])
+			}
 		}
 	}
 	return out, nil
 }
 
-func evalConcat(st *step, ins []*Tensor) (*Tensor, error) {
+func evalConcat(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) == 0 {
 		return nil, fmt.Errorf("Concat requires at least one input")
 	}
@@ -143,7 +156,7 @@ func evalConcat(st *step, ins []*Tensor) (*Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	outShape := append([]int(nil), first.Shape...)
+	outShape := w.cloneInts(first.Shape)
 	sumAxis := 0
 	for i, t := range ins {
 		if t == nil {
@@ -166,7 +179,7 @@ func evalConcat(st *step, ins []*Tensor) (*Tensor, error) {
 		sumAxis += t.Shape[axis]
 	}
 	outShape[axis] = sumAxis
-	out, err := newTensor(first.DType, outShape)
+	out, err := w.newTensor(first.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -206,11 +219,11 @@ func evalConcat(st *step, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
-func evalReshape(st *step, ins []*Tensor) (*Tensor, error) {
+func evalReshape(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
 		return nil, fmt.Errorf("Reshape requires data and shape inputs")
 	}
-	vals, err := intValues(ins[1])
+	vals, err := w.intValues(ins[1])
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +231,7 @@ func evalReshape(st *step, ins []*Tensor) (*Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	target := make([]int, len(vals))
+	target := w.allocInts(len(vals))
 	inferIdx := -1
 	prod := 1
 	hasZero := false
@@ -264,10 +277,10 @@ func evalReshape(st *step, ins []*Tensor) (*Tensor, error) {
 	} else if !hasZero && prod != inNumel {
 		return nil, fmt.Errorf("Reshape element count mismatch: input has %d, target shape %v has %d", inNumel, target, prod)
 	}
-	return ins[0].view(target)
+	return w.view(ins[0], target)
 }
 
-func evalShape(st *step, ins []*Tensor) (*Tensor, error) {
+func evalShape(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("Shape requires input")
 	}
@@ -297,7 +310,13 @@ func evalShape(st *step, ins []*Tensor) (*Tensor, error) {
 	if end < start {
 		end = start
 	}
-	out := &Tensor{DType: Int64, Shape: []int{end - start}, I64: make([]int64, end-start)}
+	n := end - start
+	sh := w.allocInts(1)
+	sh[0] = n
+	out, err := w.newTensor(Int64, sh)
+	if err != nil {
+		return nil, err
+	}
 	for i := start; i < end; i++ {
 		out.I64[i-start] = int64(x.Shape[i])
 	}
@@ -318,7 +337,7 @@ func normalizeSliceBound(v int64, dim int) int {
 	return int(v)
 }
 
-func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
+func evalSlice(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 3 || ins[0] == nil || ins[1] == nil || ins[2] == nil {
 		return nil, fmt.Errorf("Slice requires data, starts, ends inputs")
 	}
@@ -326,11 +345,11 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 	if len(data.Shape) == 0 {
 		return nil, fmt.Errorf("Slice input must have rank >= 1")
 	}
-	starts, err := intValues(ins[1])
+	starts, err := w.intValues(ins[1])
 	if err != nil {
 		return nil, err
 	}
-	ends, err := intValues(ins[2])
+	ends, err := w.intValues(ins[2])
 	if err != nil {
 		return nil, err
 	}
@@ -339,25 +358,25 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 	}
 	var axes, steps []int64
 	if len(ins) > 3 && ins[3] != nil {
-		axes, err = intValues(ins[3])
+		axes, err = w.intValues(ins[3])
 		if err != nil {
 			return nil, err
 		}
 	}
 	if len(ins) > 4 && ins[4] != nil {
-		steps, err = intValues(ins[4])
+		steps, err = w.intValues(ins[4])
 		if err != nil {
 			return nil, err
 		}
 	}
 	if axes == nil {
-		axes = make([]int64, len(starts))
+		axes = w.allocI64(len(starts))
 		for i := range axes {
 			axes[i] = int64(i)
 		}
 	}
 	if steps == nil {
-		steps = make([]int64, len(starts))
+		steps = w.allocI64(len(starts))
 		for i := range steps {
 			steps[i] = 1
 		}
@@ -366,21 +385,23 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 		return nil, fmt.Errorf("Slice parameter length mismatch: starts=%d axes=%d steps=%d", len(starts), len(axes), len(steps))
 	}
 	rank := len(data.Shape)
-	type sliceParam struct {
-		start, end, step int
-		set              bool
+	used := w.allocIntsZero(rank)
+	pStart := w.allocIntsZero(rank)
+	pEnd := w.allocInts(rank)
+	pStep := w.allocInts(rank)
+	for d := 0; d < rank; d++ {
+		pEnd[d] = data.Shape[d]
+		pStep[d] = 1
 	}
-	params := make([]sliceParam, rank)
-	seen := make(map[int]bool)
 	for i := range starts {
 		ax, err := normalizeAxis(axes[i], rank)
 		if err != nil {
 			return nil, err
 		}
-		if seen[ax] {
+		if used[ax] != 0 {
 			return nil, fmt.Errorf("Slice duplicate axis %d", ax)
 		}
-		seen[ax] = true
+		used[ax] = 1
 		step := steps[i]
 		if step <= 0 {
 			return nil, fmt.Errorf("Slice only supports positive steps, got %d", step)
@@ -394,22 +415,23 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 		if end < start {
 			end = start
 		}
-		params[ax] = sliceParam{start: start, end: end, step: int(step), set: true}
+		pStart[ax] = start
+		pEnd[ax] = end
+		pStep[ax] = int(step)
 	}
-	outShape := make([]int, rank)
+	outShape := w.allocInts(rank)
 	for d := 0; d < rank; d++ {
-		p := params[d]
-		if !p.set {
+		if used[d] == 0 {
 			outShape[d] = data.Shape[d]
 			continue
 		}
-		if p.start >= p.end {
+		if pStart[d] >= pEnd[d] {
 			outShape[d] = 0
 		} else {
-			outShape[d] = (p.end - p.start + p.step - 1) / p.step
+			outShape[d] = (pEnd[d] - pStart[d] + pStep[d] - 1) / pStep[d]
 		}
 	}
-	out, err := newTensor(data.DType, outShape)
+	out, err := w.newTensor(data.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -417,18 +439,18 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 	if n == 0 {
 		return out, nil
 	}
-	inStrides := contiguousStrides(data.Shape)
+	inStrides := w.contiguousStrides(data.Shape)
 	baseOffset := 0
-	delta := make([]int, rank)
+	delta := w.allocInts(rank)
 	for d := 0; d < rank; d++ {
-		if params[d].set {
-			baseOffset += params[d].start * inStrides[d]
-			delta[d] = params[d].step * inStrides[d]
+		if used[d] != 0 {
+			baseOffset += pStart[d] * inStrides[d]
+			delta[d] = pStep[d] * inStrides[d]
 		} else {
 			delta[d] = inStrides[d]
 		}
 	}
-	coords := make([]int, rank)
+	coords := w.allocIntsZero(rank)
 	inOffset := baseOffset
 	switch data.DType {
 	case Float32:
@@ -483,9 +505,9 @@ func evalSlice(st *step, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
-func axesFromInputOrAttr(st *step, ins []*Tensor, attrName string) ([]int64, bool, error) {
+func axesFromInputOrAttr(w *workspace, st *step, ins []*Tensor, attrName string) ([]int64, bool, error) {
 	if len(ins) > 1 && ins[1] != nil {
-		v, err := intValues(ins[1])
+		v, err := w.intValues(ins[1])
 		if err != nil {
 			return nil, true, err
 		}
@@ -499,12 +521,12 @@ func axesFromInputOrAttr(st *step, ins []*Tensor, attrName string) ([]int64, boo
 	return nil, false, nil
 }
 
-func evalSqueezeUnsqueeze(st *step, ins []*Tensor, unsqueeze bool) (*Tensor, error) {
+func evalSqueezeUnsqueeze(w *workspace, st *step, ins []*Tensor, unsqueeze bool) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("%s requires input", st.opType)
 	}
 	x := ins[0]
-	axes, hasAxes, err := axesFromInputOrAttr(st, ins, "axes")
+	axes, hasAxes, err := axesFromInputOrAttr(w, st, ins, "axes")
 	if err != nil {
 		return nil, err
 	}
@@ -513,77 +535,87 @@ func evalSqueezeUnsqueeze(st *step, ins []*Tensor, unsqueeze bool) (*Tensor, err
 			return nil, fmt.Errorf("Unsqueeze requires axes")
 		}
 		outRank := len(x.Shape) + len(axes)
-		insAxes := make([]int, len(axes))
-		seen := make(map[int]bool)
+		insAxes := w.allocInts(len(axes))
 		for i, a := range axes {
 			ax, err := normalizeInsertAxis(a, outRank)
 			if err != nil {
 				return nil, err
 			}
-			if seen[ax] {
-				return nil, fmt.Errorf("Unsqueeze duplicate axis %d", ax)
+			for j := 0; j < i; j++ {
+				if insAxes[j] == ax {
+					return nil, fmt.Errorf("Unsqueeze duplicate axis %d", ax)
+				}
 			}
-			seen[ax] = true
 			insAxes[i] = ax
 		}
 		sort.Ints(insAxes)
-		outShape := make([]int, 0, outRank)
+		outShape := w.allocInts(outRank)
 		xi := 0
 		ai := 0
 		for d := 0; d < outRank; d++ {
 			if ai < len(insAxes) && insAxes[ai] == d {
-				outShape = append(outShape, 1)
+				outShape[d] = 1
 				ai++
 			} else {
 				if xi >= len(x.Shape) {
 					return nil, fmt.Errorf("Unsqueeze axes out of range")
 				}
-				outShape = append(outShape, x.Shape[xi])
+				outShape[d] = x.Shape[xi]
 				xi++
 			}
 		}
-		return x.view(outShape)
+		return w.view(x, outShape)
 	}
 	// Squeeze
-	var axesSorted []int
+	axesSorted := w.allocInts(len(x.Shape))
+	count := 0
 	if hasAxes {
-		seen := make(map[int]bool)
 		for _, a := range axes {
 			ax, err := normalizeAxis(a, len(x.Shape))
 			if err != nil {
 				return nil, err
 			}
-			if seen[ax] {
+			dup := false
+			for j := 0; j < count; j++ {
+				if axesSorted[j] == ax {
+					dup = true
+					break
+				}
+			}
+			if dup {
 				return nil, fmt.Errorf("Squeeze duplicate axis %d", ax)
 			}
-			seen[ax] = true
 			if x.Shape[ax] != 1 {
 				return nil, fmt.Errorf("Squeeze axis %d has dimension %d != 1", ax, x.Shape[ax])
 			}
-			axesSorted = append(axesSorted, ax)
+			axesSorted[count] = ax
+			count++
 		}
 	} else {
 		for d, dim := range x.Shape {
 			if dim == 1 {
-				axesSorted = append(axesSorted, d)
+				axesSorted[count] = d
+				count++
 			}
 		}
 	}
+	axesSorted = axesSorted[:count]
 	sort.Ints(axesSorted)
-	remove := make(map[int]bool, len(axesSorted))
-	for _, a := range axesSorted {
-		remove[a] = true
-	}
-	outShape := make([]int, 0, len(x.Shape))
+	outShape := w.allocInts(len(x.Shape))
+	ai := 0
+	outN := 0
 	for d, dim := range x.Shape {
-		if !remove[d] {
-			outShape = append(outShape, dim)
+		if ai < count && axesSorted[ai] == d {
+			ai++
+			continue
 		}
+		outShape[outN] = dim
+		outN++
 	}
-	return x.view(outShape)
+	return w.view(x, outShape[:outN])
 }
 
-func evalFlatten(st *step, ins []*Tensor) (*Tensor, error) {
+func evalFlatten(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("Flatten requires input")
 	}
@@ -607,10 +639,12 @@ func evalFlatten(st *step, ins []*Tensor) (*Tensor, error) {
 	for _, d := range x.Shape[axis:] {
 		dim1 *= d
 	}
-	return x.view([]int{dim0, dim1})
+	shape := w.allocInts(2)
+	shape[0], shape[1] = dim0, dim1
+	return w.view(x, shape)
 }
 
-func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
+func evalTranspose(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("Transpose requires input")
 	}
@@ -620,7 +654,7 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	perm := make([]int, rank)
+	perm := w.allocInts(rank)
 	if !ok {
 		for i := range perm {
 			perm[i] = rank - 1 - i
@@ -629,23 +663,23 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 		if len(permRaw) != rank {
 			return nil, fmt.Errorf("Transpose perm length %d != rank %d", len(permRaw), rank)
 		}
-		seen := make(map[int]bool)
 		for i, p := range permRaw {
 			if p < 0 || int(p) >= rank {
 				return nil, fmt.Errorf("Transpose perm[%d]=%d out of range", i, p)
 			}
-			if seen[int(p)] {
-				return nil, fmt.Errorf("Transpose duplicate perm axis %d", p)
+			for j := 0; j < i; j++ {
+				if permRaw[j] == p {
+					return nil, fmt.Errorf("Transpose duplicate perm axis %d", p)
+				}
 			}
-			seen[int(p)] = true
 			perm[i] = int(p)
 		}
 	}
-	outShape := make([]int, rank)
+	outShape := w.allocInts(rank)
 	for i, p := range perm {
 		outShape[i] = x.Shape[p]
 	}
-	out, err := newTensor(x.DType, outShape)
+	out, err := w.newTensor(x.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -653,17 +687,20 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 	if n == 0 {
 		return out, nil
 	}
-	inStrides := contiguousStrides(x.Shape)
-	delta := make([]int, rank)
+	inStrides := w.contiguousStrides(x.Shape)
+	delta := w.allocInts(rank)
 	for i, p := range perm {
 		delta[i] = inStrides[p]
 	}
-	coords := make([]int, rank)
+	coords := w.allocIntsZero(rank)
 	inOffset := 0
 	switch x.DType {
 	case Float32:
 		for outPos := 0; outPos < n; outPos++ {
 			out.F32[outPos] = x.F32[inOffset]
+			if outPos+1 == n {
+				break
+			}
 			for d := rank - 1; d >= 0; d-- {
 				coords[d]++
 				inOffset += delta[d]
@@ -677,6 +714,9 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 	case Int32:
 		for outPos := 0; outPos < n; outPos++ {
 			out.I32[outPos] = x.I32[inOffset]
+			if outPos+1 == n {
+				break
+			}
 			for d := rank - 1; d >= 0; d-- {
 				coords[d]++
 				inOffset += delta[d]
@@ -690,6 +730,9 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 	case Int64:
 		for outPos := 0; outPos < n; outPos++ {
 			out.I64[outPos] = x.I64[inOffset]
+			if outPos+1 == n {
+				break
+			}
 			for d := rank - 1; d >= 0; d-- {
 				coords[d]++
 				inOffset += delta[d]
@@ -704,13 +747,13 @@ func evalTranspose(st *step, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
-func evalReduce(st *step, ins []*Tensor, mean bool) (*Tensor, error) {
+func evalReduce(w *workspace, st *step, ins []*Tensor, mean bool) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("%s requires input", st.opType)
 	}
 	x := ins[0]
 	rank := len(x.Shape)
-	axesVals, axesProvided, err := axesFromInputOrAttr(st, ins, "axes")
+	axesVals, axesProvided, err := axesFromInputOrAttr(w, st, ins, "axes")
 	if err != nil {
 		return nil, err
 	}
@@ -722,62 +765,79 @@ func evalReduce(st *step, ins []*Tensor, mean bool) (*Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	axes := make([]int, 0, len(axesVals))
+	if (!axesProvided || len(axesVals) == 0) && axesProvided && len(axesVals) == 0 && noopEmpty != 0 {
+		return w.view(x, x.Shape)
+	}
+	axesCap := rank
+	if len(axesVals) > axesCap {
+		axesCap = len(axesVals)
+	}
+	axes := w.allocInts(axesCap)
+	nAxes := 0
 	if !axesProvided || len(axesVals) == 0 {
-		if axesProvided && len(axesVals) == 0 && noopEmpty != 0 {
-			return x.view(x.Shape)
-		}
 		for d := 0; d < rank; d++ {
-			axes = append(axes, d)
+			axes[nAxes] = d
+			nAxes++
 		}
 	} else {
-		seen := make(map[int]bool)
 		for _, a := range axesVals {
 			ax, err := normalizeAxis(a, rank)
 			if err != nil {
 				return nil, err
 			}
-			if seen[ax] {
+			dup := false
+			for j := 0; j < nAxes; j++ {
+				if axes[j] == ax {
+					dup = true
+					break
+				}
+			}
+			if dup {
 				return nil, fmt.Errorf("%s duplicate axis %d", st.opType, ax)
 			}
-			seen[ax] = true
-			axes = append(axes, ax)
+			axes[nAxes] = ax
+			nAxes++
 		}
 	}
-	reduced := make([]bool, rank)
+	axes = axes[:nAxes]
+	reduced := w.allocIntsZero(rank)
 	for _, a := range axes {
-		reduced[a] = true
+		reduced[a] = 1
 	}
-	outShape := make([]int, 0, rank)
-	inDimToOutDim := make([]int, rank)
+	outShapeBuf := w.allocInts(rank)
+	inDimToOutDim := w.allocInts(rank)
+	outN := 0
 	for d := 0; d < rank; d++ {
-		if reduced[d] {
+		if reduced[d] != 0 {
 			inDimToOutDim[d] = -1
 			if keepdims != 0 {
-				outShape = append(outShape, 1)
+				outShapeBuf[outN] = 1
+				outN++
 			}
 		} else {
-			inDimToOutDim[d] = len(outShape)
-			outShape = append(outShape, x.Shape[d])
+			inDimToOutDim[d] = outN
+			outShapeBuf[outN] = x.Shape[d]
+			outN++
 		}
 	}
-	out, err := newTensor(x.DType, outShape)
+	outShape := outShapeBuf[:outN]
+	out, err := w.newTensor(x.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
-	outStrides := contiguousStrides(outShape)
-	outStrideForDim := make([]int, rank)
+	outStrides := w.contiguousStrides(outShape)
+	outStrideForDim := w.allocIntsZero(rank)
 	for d := 0; d < rank; d++ {
 		if inDimToOutDim[d] >= 0 {
 			outStrideForDim[d] = outStrides[inDimToOutDim[d]]
 		}
 	}
 	inN := x.Numel()
-	outN := out.Numel()
+	outN2 := out.Numel()
 	if inN == 0 {
 		return out, nil
 	}
-	coords := make([]int, rank)
+	coords := w.allocIntsZero(rank)
 	outPos := 0
 	switch x.DType {
 	case Float32:
@@ -793,11 +853,8 @@ func evalReduce(st *step, ins []*Tensor, mean bool) (*Tensor, error) {
 				outPos -= outStrideForDim[d] * x.Shape[d]
 			}
 		}
-		if mean && outN > 0 {
-			var count int
-			if outN > 0 {
-				count = inN / outN
-			}
+		if mean && outN2 > 0 {
+			count := inN / outN2
 			if count > 0 {
 				inv := float32(1.0 / float64(count))
 				for i := range out.F32 {

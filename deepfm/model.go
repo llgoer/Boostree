@@ -63,7 +63,10 @@ type PredictOptions struct {
 
 // Model is an immutable, concurrency-safe DeepFM inference model.
 type Model struct {
-	inner *onnxrt.Model
+	inner     *onnxrt.Model
+	inputs    []InputInfo
+	outputs   []OutputInfo
+	inputMeta []onnxrt.ValueInfo // cached Inputs() metadata for PredictOne
 }
 
 // Load loads a DeepFM ONNX model from path.
@@ -95,7 +98,11 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 	if outs[0].DType != onnxrt.Float32 {
 		return nil, fmt.Errorf("DeepFM model output %q must be float32, got %s", outs[0].Name, outs[0].DType)
 	}
-	return &Model{inner: m}, nil
+	mm := &Model{inner: m}
+	mm.inputMeta = m.Inputs()
+	mm.inputs = inputInfosFromInner(m)
+	mm.outputs = outputInfosFromInner(m)
+	return mm, nil
 }
 
 // LoadReader loads a DeepFM ONNX model from r.
@@ -127,21 +134,18 @@ func cloneShape(s []int) []int {
 
 // Info returns model metadata.
 func (m *Model) Info() Info {
-	ins := m.Inputs()
-	out := m.Outputs()
 	return Info{
 		Opset:     m.inner.Opset,
 		Producer:  m.inner.Producer,
 		NodeCount: m.inner.NodeCount,
-		Inputs:    ins,
-		Outputs:   out,
+		Inputs:    m.Inputs(),
+		Outputs:   m.Outputs(),
 	}
 }
 
-// Inputs returns input metadata in feed order.
-func (m *Model) Inputs() []InputInfo {
-	vis := m.inner.Inputs()
-	kinds := m.inner.InputKinds()
+func inputInfosFromInner(inner *onnxrt.Model) []InputInfo {
+	vis := inner.Inputs()
+	kinds := inner.InputKinds()
 	out := make([]InputInfo, len(vis))
 	for i, vi := range vis {
 		kind := InputGeneric
@@ -158,9 +162,8 @@ func (m *Model) Inputs() []InputInfo {
 	return out
 }
 
-// Outputs returns output metadata in declaration order.
-func (m *Model) Outputs() []OutputInfo {
-	vis := m.inner.Outputs()
+func outputInfosFromInner(inner *onnxrt.Model) []OutputInfo {
+	vis := inner.Outputs()
 	out := make([]OutputInfo, len(vis))
 	for i, vi := range vis {
 		out[i] = OutputInfo{
@@ -168,6 +171,26 @@ func (m *Model) Outputs() []OutputInfo {
 			DType: fromInternalDType(vi.DType),
 			Shape: cloneShape(vi.Shape),
 		}
+	}
+	return out
+}
+
+// Inputs returns input metadata in feed order.
+func (m *Model) Inputs() []InputInfo {
+	out := make([]InputInfo, len(m.inputs))
+	for i, in := range m.inputs {
+		in.Shape = cloneShape(in.Shape)
+		out[i] = in
+	}
+	return out
+}
+
+// Outputs returns output metadata in declaration order.
+func (m *Model) Outputs() []OutputInfo {
+	out := make([]OutputInfo, len(m.outputs))
+	for i, o := range m.outputs {
+		o.Shape = cloneShape(o.Shape)
+		out[i] = o
 	}
 	return out
 }
@@ -180,7 +203,9 @@ func (m *Model) InputIndex(name string) (int, bool) {
 // ValidateInputs checks input count, dtypes, shapes and data lengths without
 // running the graph.
 func (m *Model) ValidateInputs(feeds []Tensor) error {
-	in, err := toInternalFeeds(feeds)
+	sc := feedScratchPool.Get().(*feedScratch)
+	defer feedScratchPool.Put(sc)
+	in, err := sc.convert(feeds)
 	if err != nil {
 		return err
 	}
@@ -189,7 +214,9 @@ func (m *Model) ValidateInputs(feeds []Tensor) error {
 
 // OutputShape returns the runtime output shape for the given feeds.
 func (m *Model) OutputShape(feeds []Tensor) ([]int, error) {
-	in, err := toInternalFeeds(feeds)
+	sc := feedScratchPool.Get().(*feedScratch)
+	defer feedScratchPool.Put(sc)
+	in, err := sc.convert(feeds)
 	if err != nil {
 		return nil, err
 	}
@@ -199,12 +226,16 @@ func (m *Model) OutputShape(feeds []Tensor) ([]int, error) {
 // Predict runs batch inference and writes row-major float32 outputs into out.
 // The output slice must have room for the full output tensor (see OutputShape).
 func (m *Model) Predict(feeds []Tensor, out []float32, opt PredictOptions) error {
-	in, err := toInternalFeeds(feeds)
+	if opt.Workers < 0 {
+		return fmt.Errorf("workers must be >= 0 (got %d)", opt.Workers)
+	}
+	sc := feedScratchPool.Get().(*feedScratch)
+	defer feedScratchPool.Put(sc)
+	in, err := sc.convert(feeds)
 	if err != nil {
 		return err
 	}
-	_, err = m.inner.Predict(in, out, opt.Workers)
-	return err
+	return m.inner.PredictInto(in, out, opt.Workers)
 }
 
 // PredictOne runs single-row inference on the fast path. Inputs may either
@@ -214,36 +245,11 @@ func (m *Model) PredictOne(feeds []Tensor, out []float32, opt PredictOptions) er
 	if opt.Workers < 0 {
 		return fmt.Errorf("workers must be >= 0 (got %d)", opt.Workers)
 	}
-	infos := m.inner.Inputs()
-	if len(feeds) != len(infos) {
-		return fmt.Errorf("input count mismatch: model expects %d inputs, got %d", len(infos), len(feeds))
+	sc := feedScratchPool.Get().(*feedScratch)
+	defer feedScratchPool.Put(sc)
+	in, err := sc.convertOne(m, feeds)
+	if err != nil {
+		return err
 	}
-	norm := make([]Tensor, len(feeds))
-	for i, f := range feeds {
-		info := infos[i]
-		nf := f
-		if info.HasShape && len(info.Shape) > 0 {
-			switch {
-			case len(f.Shape) == len(info.Shape):
-				if f.Shape[0] != 1 {
-					return fmt.Errorf("PredictOne requires batch size 1 for input %q, got shape %v", info.Name, f.Shape)
-				}
-			case len(f.Shape) == len(info.Shape)-1:
-				for d := 0; d < len(f.Shape); d++ {
-					want := info.Shape[d+1]
-					if want >= 0 && f.Shape[d] != want {
-						return fmt.Errorf("input %q shape %v does not match expected non-batch dims %v", info.Name, f.Shape, info.Shape[1:])
-					}
-				}
-				newShape := make([]int, len(f.Shape)+1)
-				newShape[0] = 1
-				copy(newShape[1:], f.Shape)
-				nf.Shape = newShape
-			default:
-				return fmt.Errorf("PredictOne input %q shape %v rank does not match expected %v", info.Name, f.Shape, info.Shape)
-			}
-		}
-		norm[i] = nf
-	}
-	return m.Predict(norm, out, PredictOptions{Workers: 1})
+	return m.inner.PredictInto(in, out, 1)
 }

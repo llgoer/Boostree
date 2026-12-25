@@ -129,100 +129,130 @@ func (m *Model) resolveRef(ref inputRef, feeds, vals []*Tensor) (*Tensor, error)
 	}
 }
 
-func (m *Model) evalStep(st *step, ins []*Tensor) ([]*Tensor, error) {
-	outCount := len(st.outputs)
-	if outCount == 0 {
-		return nil, fmt.Errorf("node has no outputs")
+func finishStep(outs []*Tensor, t *Tensor, err error) error {
+	if err != nil {
+		return err
 	}
-	one := func(t *Tensor, err error) ([]*Tensor, error) {
-		if err != nil {
-			return nil, err
-		}
-		if outCount != 1 {
-			return nil, fmt.Errorf("op expects 1 output, graph declares %d", outCount)
-		}
-		return []*Tensor{t}, nil
+	if len(outs) != 1 {
+		return fmt.Errorf("op expects 1 output, graph declares %d", len(outs))
+	}
+	outs[0] = t
+	return nil
+}
+
+func (m *Model) evalStep(w *workspace, st *step, ins []*Tensor, outs []*Tensor) error {
+	if len(outs) == 0 {
+		return fmt.Errorf("node has no outputs")
 	}
 	switch st.opType {
 	case "Gather":
-		t, err := evalGather(st, ins)
-		return one(t, err)
+		t, err := evalGather(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Concat":
-		t, err := evalConcat(st, ins)
-		return one(t, err)
+		t, err := evalConcat(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Reshape":
-		t, err := evalReshape(st, ins)
-		return one(t, err)
+		t, err := evalReshape(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Shape":
-		t, err := evalShape(st, ins)
-		return one(t, err)
+		t, err := evalShape(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Slice":
-		t, err := evalSlice(st, ins)
-		return one(t, err)
+		t, err := evalSlice(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Squeeze":
-		t, err := evalSqueezeUnsqueeze(st, ins, false)
-		return one(t, err)
+		t, err := evalSqueezeUnsqueeze(w, st, ins, false)
+		return finishStep(outs, t, err)
 	case "Unsqueeze":
-		t, err := evalSqueezeUnsqueeze(st, ins, true)
-		return one(t, err)
+		t, err := evalSqueezeUnsqueeze(w, st, ins, true)
+		return finishStep(outs, t, err)
 	case "Flatten":
-		t, err := evalFlatten(st, ins)
-		return one(t, err)
+		t, err := evalFlatten(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Transpose":
-		t, err := evalTranspose(st, ins)
-		return one(t, err)
+		t, err := evalTranspose(w, st, ins)
+		return finishStep(outs, t, err)
 	case "Mul", "Add", "Sub", "Div", "Pow":
 		if len(ins) < 2 {
-			return nil, fmt.Errorf("%s requires two inputs", st.opType)
+			return fmt.Errorf("%s requires two inputs", st.opType)
 		}
-		t, err := evalBinaryElementwise(st.opType, ins[0], ins[1])
-		return one(t, err)
+		t, err := evalBinaryElementwise(w, st.opType, ins[0], ins[1])
+		return finishStep(outs, t, err)
 	case "Clip":
-		t, err := evalClip(st, ins)
-		return one(t, err)
+		t, err := evalClip(w, st, ins)
+		return finishStep(outs, t, err)
 	case "ReduceSum":
-		t, err := evalReduce(st, ins, false)
-		return one(t, err)
+		t, err := evalReduce(w, st, ins, false)
+		return finishStep(outs, t, err)
 	case "ReduceMean":
-		t, err := evalReduce(st, ins, true)
-		return one(t, err)
+		t, err := evalReduce(w, st, ins, true)
+		return finishStep(outs, t, err)
 	case "MatMul":
-		t, err := evalMatMul(ins)
-		return one(t, err)
+		t, err := evalMatMul(w, ins)
+		return finishStep(outs, t, err)
 	case "Gemm":
-		t, err := evalGemm(st, ins)
-		return one(t, err)
+		t, err := evalGemm(w, st, ins)
+		return finishStep(outs, t, err)
 	case "BatchNormalization":
-		return evalBatchNormalization(st, ins, outCount)
-	case "Relu", "Sigmoid", "Tanh", "LeakyRelu":
+		return evalBatchNormalization(w, st, ins, outs)
+	case "Relu", "Sigmoid", "Tanh", "LeakyRelu", "Erf", "HardSwish", "Swish", "Mish", "Softplus":
 		if len(ins) < 1 || ins[0] == nil {
-			return nil, fmt.Errorf("%s requires input", st.opType)
+			return fmt.Errorf("%s requires input", st.opType)
 		}
 		alpha := float32(0.01)
 		if st.opType == "LeakyRelu" {
 			var err error
 			alpha, err = attrFloat(st.attrs, "alpha", 0.01)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
-		t, err := evalUnaryFloat(st.opType, alpha, ins[0])
-		return one(t, err)
+		t, err := evalUnaryFloat(w, st.opType, alpha, ins[0])
+		return finishStep(outs, t, err)
+	case "Gelu":
+		if len(ins) < 1 || ins[0] == nil {
+			return fmt.Errorf("Gelu requires input")
+		}
+		t, err := evalGelu(w, st, ins[0])
+		return finishStep(outs, t, err)
+	case "Softmax":
+		t, err := evalSoftmax(w, st, ins, false)
+		return finishStep(outs, t, err)
+	case "LogSoftmax":
+		t, err := evalSoftmax(w, st, ins, true)
+		return finishStep(outs, t, err)
+	case "Min", "Max":
+		t, err := evalMinMax(w, st, ins, st.opType == "Max")
+		return finishStep(outs, t, err)
+	case "LayerNormalization":
+		return evalLayerNormalization(w, st, ins, outs)
+	case "Expand":
+		t, err := evalExpand(w, st, ins)
+		return finishStep(outs, t, err)
+	case "Tile":
+		t, err := evalTile(w, st, ins)
+		return finishStep(outs, t, err)
+	case "GatherElements":
+		t, err := evalGatherElements(w, st, ins)
+		return finishStep(outs, t, err)
+	case "Split":
+		return evalSplit(w, st, ins, outs)
 	case "Dropout":
-		return evalDropout(st, ins, outCount)
+		t, err := evalDropout(w, st, ins, len(outs))
+		return finishStep(outs, t, err)
 	case "Identity":
 		if len(ins) < 1 || ins[0] == nil {
-			return nil, fmt.Errorf("Identity requires input")
+			return fmt.Errorf("Identity requires input")
 		}
-		t, err := ins[0].view(ins[0].Shape)
-		return one(t, err)
+		t, err := w.view(ins[0], ins[0].Shape)
+		return finishStep(outs, t, err)
 	case "Cast":
 		if len(ins) < 1 || ins[0] == nil {
-			return nil, fmt.Errorf("Cast requires input")
+			return fmt.Errorf("Cast requires input")
 		}
 		toRaw, err := attrInt(st.attrs, "to", 0)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var target DType
 		switch toRaw {
@@ -236,12 +266,12 @@ func (m *Model) evalStep(st *step, ins []*Tensor) ([]*Tensor, error) {
 			onnxproto.DataTypeBool:
 			target = Int64
 		default:
-			return nil, fmt.Errorf("unsupported Cast target data_type %d", toRaw)
+			return fmt.Errorf("unsupported Cast target data_type %d", toRaw)
 		}
-		t, err := castTensor(ins[0], target)
-		return one(t, err)
+		t, err := castTensor(w, ins[0], target)
+		return finishStep(outs, t, err)
 	default:
-		return nil, fmt.Errorf("unsupported ONNX op_type=%q name=%q", st.opType, st.name)
+		return fmt.Errorf("unsupported ONNX op_type=%q name=%q", st.opType, st.name)
 	}
 }
 
@@ -278,20 +308,11 @@ func (m *Model) OutputProducerOp() string {
 	return ""
 }
 
-// Run executes the graph and returns the graph outputs. The caller owns the
-// returned tensors.
-func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {
-	if err := m.ValidateInputs(feeds); err != nil {
-		return nil, err
-	}
-	vals := make([]*Tensor, m.numSlots)
-	maxInputs := 0
-	for i := range m.steps {
-		if len(m.steps[i].inputs) > maxInputs {
-			maxInputs = len(m.steps[i].inputs)
-		}
-	}
-	insBuf := make([]*Tensor, maxInputs)
+// runWithWorkspace executes steps using w. ValidateInputs must have succeeded
+// and w.prepareSlices(m) must have been called.
+func (m *Model) runWithWorkspace(w *workspace, feeds []*Tensor) ([]*Tensor, error) {
+	vals := w.vals
+	insBuf := w.ins
 	for si := range m.steps {
 		st := &m.steps[si]
 		ins := insBuf[:len(st.inputs)]
@@ -302,12 +323,16 @@ func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {
 			}
 			ins[j] = v
 		}
-		outs, err := m.evalStep(st, ins)
-		if err != nil {
-			return nil, fmt.Errorf("node %q op_type=%q: %w", st.name, st.opType, err)
+		nOut := len(st.outputs)
+		if cap(w.stepOuts) < nOut {
+			w.stepOuts = make([]*Tensor, nOut)
 		}
-		if len(outs) != len(st.outputs) {
-			return nil, fmt.Errorf("node %q op_type=%q returned %d outputs, graph declares %d", st.name, st.opType, len(outs), len(st.outputs))
+		outs := w.stepOuts[:nOut]
+		for i := range outs {
+			outs[i] = nil
+		}
+		if err := m.evalStep(w, st, ins, outs); err != nil {
+			return nil, fmt.Errorf("node %q op_type=%q: %w", st.name, st.opType, err)
 		}
 		for j, slot := range st.outputs {
 			t := outs[j]
@@ -323,7 +348,7 @@ func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {
 			vals[slot] = t
 		}
 	}
-	results := make([]*Tensor, len(m.outputRefs))
+	results := w.results
 	for i, ref := range m.outputRefs {
 		v, err := m.resolveRef(ref, feeds, vals)
 		if err != nil {
@@ -335,6 +360,17 @@ func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {
 		results[i] = v
 	}
 	return results, nil
+}
+
+// Run executes the graph and returns the graph outputs. The caller owns the
+// returned tensors.
+func (m *Model) Run(feeds []*Tensor) ([]*Tensor, error) {
+	if err := m.ValidateInputs(feeds); err != nil {
+		return nil, err
+	}
+	w := &workspace{}
+	w.prepareSlices(m)
+	return m.runWithWorkspace(w, feeds)
 }
 
 func allFeedsEmptyBatch(feeds []*Tensor) bool {
@@ -380,7 +416,9 @@ func (m *Model) OutputShape(feeds []*Tensor) ([]int, error) {
 			return sh, nil
 		}
 	}
-	outs, err := m.Run(feeds)
+	w := getWorkspace(m)
+	defer putWorkspace(w)
+	outs, err := m.runWithWorkspace(w, feeds)
 	if err != nil {
 		return nil, err
 	}
@@ -390,9 +428,7 @@ func (m *Model) OutputShape(feeds []*Tensor) ([]int, error) {
 	return cloneIntSlice(outs[0].Shape), nil
 }
 
-// Predict runs the graph and copies the single float32 output into out.
-// It returns the output shape.
-func (m *Model) Predict(feeds []*Tensor, out []float32, workers int) ([]int, error) {
+func (m *Model) predict(feeds []*Tensor, out []float32, workers int, wantShape bool) ([]int, error) {
 	if workers < 0 {
 		return nil, fmt.Errorf("workers must be >= 0 (got %d)", workers)
 	}
@@ -407,10 +443,15 @@ func (m *Model) Predict(feeds []*Tensor, out []float32, workers int) ([]int, err
 			if need := shapeNumel(sh); len(out) < need {
 				return nil, fmt.Errorf("output slice too short: need %d, got %d", need, len(out))
 			}
-			return sh, nil
+			if wantShape {
+				return sh, nil
+			}
+			return nil, nil
 		}
 	}
-	outs, err := m.Run(feeds)
+	w := getWorkspace(m)
+	defer putWorkspace(w)
+	outs, err := m.runWithWorkspace(w, feeds)
 	if err != nil {
 		return nil, err
 	}
@@ -426,5 +467,21 @@ func (m *Model) Predict(feeds []*Tensor, out []float32, workers int) ([]int, err
 		return nil, fmt.Errorf("output slice too short: need %d, got %d", need, len(out))
 	}
 	copy(out, res.F32)
-	return cloneIntSlice(res.Shape), nil
+	if wantShape {
+		return cloneIntSlice(res.Shape), nil
+	}
+	return nil, nil
+}
+
+// Predict runs the graph and copies the single float32 output into out.
+// It returns the output shape.
+func (m *Model) Predict(feeds []*Tensor, out []float32, workers int) ([]int, error) {
+	return m.predict(feeds, out, workers, true)
+}
+
+// PredictInto is Predict without allocating a shape result. It is the
+// allocation-free hot path used by the deepfm package.
+func (m *Model) PredictInto(feeds []*Tensor, out []float32, workers int) error {
+	_, err := m.predict(feeds, out, workers, false)
+	return err
 }

@@ -134,7 +134,8 @@
   - 两输入：`x_cat`（int64 `[N,F]`）+ `x_num`（float32 `[N,D]`）；
   - 单输入：`input_features`（float32 `[N,F+D]`），图内通过 `Slice` + `Cast` 得到类别索引；
   - 支持动态 batch（`batch` 符号维），batch=0 返回 0 行结果。
-- **首期算子子集**：`Gather`、`Concat`、`Reshape`、`Shape`、`Slice`、`Squeeze`、`Unsqueeze`、`Flatten`、`Transpose`、`Add`、`Sub`、`Mul`、`Div`、`Pow`、`Clip`、`ReduceSum`、`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（eval）、`Relu`、`Sigmoid`、`Tanh`、`LeakyRelu`、`Dropout`（eval）、`Identity`、`Cast`、`Constant`。
+- **算子子集**：`Gather`、`GatherElements`、`Concat`、`Reshape`、`Shape`、`Slice`、`Squeeze`、`Unsqueeze`、`Flatten`、`Transpose`、`Expand`、`Tile`、`Split`、`Add`、`Sub`、`Mul`、`Div`、`Pow`、`Min`、`Max`、`Clip`、`ReduceSum`、`ReduceMean`、`Softmax`、`LogSoftmax`、`MatMul`、`Gemm`、`BatchNormalization`（eval）、`Relu`、`Sigmoid`、`Tanh`、`LeakyRelu`、`Gelu`、`Erf`、`HardSwish`、`Swish`、`Mish`、`Softplus`、`Dropout`（eval）、`LayerNormalization`、`Identity`、`Cast`、`Constant`。
+- **执行与内存**：`internal/onnxrt` 使用 workspace arena 与张量/临时缓冲池化（`sync.Pool`），形状/步长/坐标等元数据均从 arena 分配；`BatchNormalization` 在参数全为常量初始化器时于加载期折叠 `scale/sqrt(var+eps)` 与偏移；`Split`/`LayerNormalization` 等多输出算子支持任意输出数（`stepOuts` 复用）。DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op, 0 allocs/op`。
 - **语义约定**：
   - `BatchNormalization` 仅支持推理态（`training_mode=0` 或省略），使用 `input_mean`/`input_var`；
   - `Dropout` 仅支持推理态（`training_mode` 为 false/省略），否则拒绝；
@@ -143,7 +144,8 @@
   - `Slice` 支持正 step、负轴/负索引与 `INT64_MAX` 结束值截断。
 - **不支持**：
   - 控制流（`If`/`Loop`/`Scan`）、训练/反向算子、自定义 domain/Function、external data、SparseTensor、字符串/序列/Map、FP16/BF16/量化类型；
-  - `Where`、`Min`、`Max`、`Split`、`GatherElements`、`Expand`、`ConstantOfShape` 等扩展算子（后续阶段）。
+  - `Where`、`ConstantOfShape`、`ReduceProd`、`ReduceMax`、`ReduceMin` 与布尔张量算子（当前 Tensor 仅支持 float32/int32/int64）；
+  - `Split` 的负 `step`/非标准导出形态、`Expand` 的负维度等非常规语义。
 - **DeepFM 契约**：
   - `Model.InputSpec()` 返回 `two_input` 或 `single_input`、输入名及静态宽度（`Fields` / `Numerics`）；
   - `Model.ValidateFeatureLayout(fields, numerics)` 在加载后尽早校验线上类别字段数与数值维（单输入模型校验 `fields+numerics` 等于展平宽度）；
@@ -152,7 +154,7 @@
 - **后处理**：
   - 模型输出已包含图内 `Sigmoid` 与 `prior_logit_shift`；
   - Platt 校准参数（`meta.json` 的 `platt`）不包含在 ONNX 图内，Go 侧可用 `deepfm.PlattParams` / `OutputSpec.CalibrateInPlace`（或 `ApplyPlatt` / `ApplyPlattInPlace`）按训练脚本公式后处理。
-- **测试**：独立测试脚本 `testscripts/deepfm_train_export.py` 提供 DeepFM 训练/导出/ORT 校验（`python testscripts/deepfm_train_export.py`），`testscripts/deepfm_smoke_test.py` 端到端比对 Go `deepfm` 推理；`deepfm/testdata/gen_fixtures.py` 复用该脚本导出 two/single ONNX 与 ORT 黄金输出，`go test ./deepfm` 对齐容差 `1e-4`。
+- **测试**：独立测试脚本 `testscripts/deepfm_train_export.py` 提供 DeepFM 训练/导出/ORT 校验（`python testscripts/deepfm_train_export.py`），`testscripts/deepfm_smoke_test.py` 端到端比对 Go `deepfm` 推理；`deepfm/testdata/gen_fixtures.py` 复用该脚本导出 two/single ONNX 与 ORT 黄金输出，`go test ./deepfm` 对齐容差 `1e-4`。扩展算子由 `deepfm/testdata/gen_extra_ops.py` 生成 `extra_*.onnx` 与 `extra_ops.json`（ORT 黄金输出，opset 20/24），由 `TestDeepFMExtraOpsMatchORT` 校验。
 
 ## 6. 跨格式语义差异
 

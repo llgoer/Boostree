@@ -788,7 +788,7 @@ func validateStepStatic(st *step, ins []valueMeta, consts []*Tensor, outCount in
 			return []valueMeta{out, ins[3], ins[4]}, nil
 		}
 		return nil, fmt.Errorf("BatchNormalization supports 1 or 3 outputs, got %d", outCount)
-	case "Relu", "Sigmoid", "Tanh", "LeakyRelu":
+	case "Relu", "Sigmoid", "Tanh", "LeakyRelu", "Erf", "HardSwish", "Swish", "Mish", "Softplus":
 		if len(ins) < 1 {
 			return nil, fmt.Errorf("%s requires input", st.opType)
 		}
@@ -800,6 +800,343 @@ func validateStepStatic(st *step, ins []valueMeta, consts []*Tensor, outCount in
 			return nil, fmt.Errorf("%s only supports float32, got %s", st.opType, x.dtype)
 		}
 		return []valueMeta{metaOut(Float32, cloneIntSlice(x.shape), x.hasShape)}, nil
+	case "Gelu":
+		if len(ins) < 1 {
+			return nil, fmt.Errorf("Gelu requires input")
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		if x.dtype != Float32 {
+			return nil, fmt.Errorf("Gelu only supports float32, got %s", x.dtype)
+		}
+		if approx, err := attrString(st.attrs, "approximate", "none"); err != nil {
+			return nil, err
+		} else if approx != "none" && approx != "tanh" {
+			return nil, fmt.Errorf("unsupported Gelu approximate %q", approx)
+		}
+		return []valueMeta{metaOut(Float32, cloneIntSlice(x.shape), x.hasShape)}, nil
+	case "Softmax", "LogSoftmax":
+		if len(ins) < 1 {
+			return nil, fmt.Errorf("%s requires input", st.opType)
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		if x.dtype != Float32 {
+			return nil, fmt.Errorf("%s only supports float32, got %s", st.opType, x.dtype)
+		}
+		if x.hasShape {
+			if len(x.shape) == 0 {
+				return nil, fmt.Errorf("%s requires rank >= 1 input", st.opType)
+			}
+			defaultAxis := int64(-1)
+			if st.opset > 0 && st.opset < 13 {
+				defaultAxis = 1
+			}
+			axisRaw, err := attrInt(st.attrs, "axis", defaultAxis)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := normalizeAxis(axisRaw, len(x.shape)); err != nil {
+				return nil, err
+			}
+		}
+		return []valueMeta{metaOut(Float32, cloneIntSlice(x.shape), x.hasShape)}, nil
+	case "Min", "Max":
+		if len(ins) == 0 {
+			return nil, fmt.Errorf("%s requires inputs", st.opType)
+		}
+		acc, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		for i := 1; i < len(ins); i++ {
+			m, err := need(i)
+			if err != nil {
+				return nil, err
+			}
+			acc, err = inferBroadcastMeta(st.opType, acc, m)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return []valueMeta{acc}, nil
+	case "LayerNormalization":
+		if len(ins) < 2 {
+			return nil, fmt.Errorf("LayerNormalization requires X and Scale inputs")
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		scale, err := need(1)
+		if err != nil {
+			return nil, err
+		}
+		if x.dtype != Float32 || scale.dtype != Float32 {
+			return nil, fmt.Errorf("LayerNormalization only supports float32 inputs")
+		}
+		if len(ins) > 2 && knownDType(ins[2]) && ins[2].dtype != Float32 {
+			return nil, fmt.Errorf("LayerNormalization bias must be float32, got %s", ins[2].dtype)
+		}
+		if !x.hasShape {
+			unknown := metaOut(Float32, nil, false)
+			if outCount == 1 {
+				return []valueMeta{unknown}, nil
+			}
+			if outCount == 3 {
+				return []valueMeta{unknown, unknown, unknown}, nil
+			}
+			return nil, fmt.Errorf("LayerNormalization supports 1 or 3 outputs, got %d", outCount)
+		}
+		rank := len(x.shape)
+		if rank == 0 {
+			return nil, fmt.Errorf("LayerNormalization requires rank >= 1 input")
+		}
+		axisRaw, err := attrInt(st.attrs, "axis", -1)
+		if err != nil {
+			return nil, err
+		}
+		axis, err := normalizeAxis(axisRaw, rank)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := attrFloat(st.attrs, "epsilon", 1e-5); err != nil {
+			return nil, err
+		}
+		normShape := x.shape[axis:]
+		checkParam := func(name string, m valueMeta) error {
+			if !m.hasShape {
+				return nil
+			}
+			if len(m.shape) != len(normShape) {
+				return fmt.Errorf("LayerNormalization %s rank %d does not match normalized dims %v", name, len(m.shape), normShape)
+			}
+			for i := range normShape {
+				if normShape[i] >= 0 && m.shape[i] >= 0 && normShape[i] != m.shape[i] {
+					return fmt.Errorf("LayerNormalization %s shape %v does not match normalized dims %v", name, m.shape, normShape)
+				}
+			}
+			return nil
+		}
+		if err := checkParam("scale", scale); err != nil {
+			return nil, err
+		}
+		if len(ins) > 2 {
+			if err := checkParam("bias", ins[2]); err != nil {
+				return nil, err
+			}
+		}
+		out := metaOut(Float32, cloneIntSlice(x.shape), true)
+		if outCount == 1 {
+			return []valueMeta{out}, nil
+		}
+		if outCount != 3 {
+			return nil, fmt.Errorf("LayerNormalization supports 1 or 3 outputs, got %d", outCount)
+		}
+		statShape := cloneIntSlice(x.shape)
+		for d := axis; d < rank; d++ {
+			statShape[d] = 1
+		}
+		return []valueMeta{out, metaOut(Float32, statShape, true), metaOut(Float32, cloneIntSlice(statShape), true)}, nil
+	case "Expand":
+		if len(ins) < 2 {
+			return nil, fmt.Errorf("Expand requires input and shape inputs")
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		shapeM, err := need(1)
+		if err != nil {
+			return nil, err
+		}
+		if shapeM.dtype != Int64 && shapeM.dtype != Int32 {
+			return nil, fmt.Errorf("Expand shape must be int64/int32, got %s", shapeM.dtype)
+		}
+		if x.hasShape {
+			if vals, ok := staticIntValues(consts[1]); ok {
+				target := make([]int, len(vals))
+				for i, v := range vals {
+					if v < 0 {
+						return nil, fmt.Errorf("Expand shape contains negative dim %d", v)
+					}
+					target[i] = int(v)
+				}
+				shapeMeta := valueMeta{dtype: x.dtype, shape: target, hasShape: true}
+				out, err := inferBroadcastMeta("Expand", x, shapeMeta)
+				if err != nil {
+					return nil, err
+				}
+				return []valueMeta{out}, nil
+			}
+		}
+		return []valueMeta{metaOut(x.dtype, nil, false)}, nil
+	case "Tile":
+		if len(ins) < 2 {
+			return nil, fmt.Errorf("Tile requires input and repeats inputs")
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		repM, err := need(1)
+		if err != nil {
+			return nil, err
+		}
+		if repM.dtype != Int64 && repM.dtype != Int32 {
+			return nil, fmt.Errorf("Tile repeats must be int64/int32, got %s", repM.dtype)
+		}
+		if x.hasShape {
+			if vals, ok := staticIntValues(consts[1]); ok {
+				if len(vals) != len(x.shape) {
+					return nil, fmt.Errorf("Tile repeats length %d != input rank %d", len(vals), len(x.shape))
+				}
+				outShape := make([]int, len(x.shape))
+				for d, v := range vals {
+					if v < 0 {
+						return nil, fmt.Errorf("Tile repeat[%d]=%d is negative", d, v)
+					}
+					if x.shape[d] < 0 {
+						outShape[d] = -1
+					} else {
+						outShape[d] = x.shape[d] * int(v)
+					}
+				}
+				return []valueMeta{metaOut(x.dtype, outShape, true)}, nil
+			}
+		}
+		return []valueMeta{metaOut(x.dtype, nil, false)}, nil
+	case "GatherElements":
+		if len(ins) < 2 {
+			return nil, fmt.Errorf("GatherElements requires data and indices inputs")
+		}
+		data, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := need(1)
+		if err != nil {
+			return nil, err
+		}
+		if idx.dtype != Int64 && idx.dtype != Int32 {
+			return nil, fmt.Errorf("GatherElements indices must be int32/int64, got %s", idx.dtype)
+		}
+		if data.hasShape && idx.hasShape {
+			if len(data.shape) != len(idx.shape) {
+				return nil, fmt.Errorf("GatherElements rank mismatch: data rank %d, indices rank %d", len(data.shape), len(idx.shape))
+			}
+			if len(data.shape) == 0 {
+				return nil, fmt.Errorf("GatherElements requires rank >= 1 inputs")
+			}
+			axisRaw, err := attrInt(st.attrs, "axis", 0)
+			if err != nil {
+				return nil, err
+			}
+			axis, err := normalizeAxis(axisRaw, len(data.shape))
+			if err != nil {
+				return nil, err
+			}
+			for d := 0; d < len(data.shape); d++ {
+				if d != axis && idx.shape[d] >= 0 && data.shape[d] >= 0 && idx.shape[d] > data.shape[d] {
+					return nil, fmt.Errorf("GatherElements indices dim %d is %d, larger than data dim %d", d, idx.shape[d], data.shape[d])
+				}
+			}
+			return []valueMeta{metaOut(data.dtype, cloneIntSlice(idx.shape), true)}, nil
+		}
+		return []valueMeta{metaOut(data.dtype, nil, false)}, nil
+	case "Split":
+		if len(ins) < 1 {
+			return nil, fmt.Errorf("Split requires input")
+		}
+		if outCount == 0 {
+			return nil, fmt.Errorf("Split requires at least one output")
+		}
+		x, err := need(0)
+		if err != nil {
+			return nil, err
+		}
+		unknown := make([]valueMeta, outCount)
+		for i := range unknown {
+			unknown[i] = metaOut(x.dtype, nil, false)
+		}
+		if !x.hasShape || len(x.shape) == 0 {
+			return unknown, nil
+		}
+		axisRaw, err := attrInt(st.attrs, "axis", 0)
+		if err != nil {
+			return nil, err
+		}
+		axis, err := normalizeAxis(axisRaw, len(x.shape))
+		if err != nil {
+			return nil, err
+		}
+		dim := x.shape[axis]
+		var sizes []int
+		hasSplitInput := len(ins) > 1 && (ins[1].dtype != 0 || consts[1] != nil)
+		if hasSplitInput {
+			if sm, err := need(1); err != nil {
+				return nil, err
+			} else if sm.dtype != Int64 && sm.dtype != Int32 {
+				return nil, fmt.Errorf("Split sizes must be int64/int32, got %s", sm.dtype)
+			}
+			if vals, ok := staticIntValues(consts[1]); ok {
+				sizes = make([]int, len(vals))
+				for i, v := range vals {
+					if v < 0 {
+						return nil, fmt.Errorf("Split size[%d]=%d is negative", i, v)
+					}
+					sizes[i] = int(v)
+				}
+			}
+		} else if vals, ok, err := attrInts(st.attrs, "split"); err != nil {
+			return nil, err
+		} else if ok {
+			sizes = make([]int, len(vals))
+			for i, v := range vals {
+				if v < 0 {
+					return nil, fmt.Errorf("Split size[%d]=%d is negative", i, v)
+				}
+				sizes[i] = int(v)
+			}
+		}
+		if a, ok := st.attrs["num_outputs"]; ok && a.HasI {
+			if len(sizes) > 0 || hasSplitInput {
+				return nil, fmt.Errorf("Split cannot specify both split and num_outputs")
+			}
+			if int(a.I) != outCount {
+				return nil, fmt.Errorf("Split num_outputs=%d does not match %d outputs", a.I, outCount)
+			}
+		}
+		if len(sizes) > 0 {
+			if len(sizes) != outCount {
+				return nil, fmt.Errorf("Split has %d outputs, split sizes has %d", outCount, len(sizes))
+			}
+			sum := 0
+			for _, s := range sizes {
+				sum += s
+			}
+			if dim >= 0 && sum != dim {
+				return nil, fmt.Errorf("Split sizes sum %d != axis dimension %d", sum, dim)
+			}
+		} else if dim >= 0 {
+			sizes = make([]int, outCount)
+			splitEvenSizes(dim, outCount, sizes)
+		}
+		metas := make([]valueMeta, outCount)
+		for i := 0; i < outCount; i++ {
+			sh := cloneIntSlice(x.shape)
+			if sizes != nil {
+				sh[axis] = sizes[i]
+			} else {
+				sh[axis] = -1
+			}
+			metas[i] = metaOut(x.dtype, sh, true)
+		}
+		return metas, nil
 	case "Dropout":
 		if len(ins) < 1 {
 			return nil, fmt.Errorf("Dropout requires input")

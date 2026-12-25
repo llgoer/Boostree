@@ -59,7 +59,8 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 支持无状态包装节点 `Identity` / `Cast` / `ZipMap` / `Reshape` / `Flatten` 与单输入 `Concat`；`ZipMap` 包装时仍返回树输出的概率张量语义（不返回 ONNX map）；`Reshape`/`Flatten` 保持行主序特征顺序；不支持的节点会报出具体 `op_type` 和节点名
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
 - DeepFM ONNX 神经图推理（`deepfm` 包）：
-  - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素运算、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Dropout`（推理态）、`Identity`/`Cast`/`Constant`
+  - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`/`GatherElements`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`/`Expand`/`Tile`、`Split`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`/`Min`/`Max`、`Clip`、`ReduceSum`/`ReduceMean`、`Softmax`/`LogSoftmax`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`/`Gelu`/`Erf`/`HardSwish`/`Swish`/`Mish`/`Softplus`、`Dropout`（推理态）、`LayerNormalization`、`Identity`/`Cast`/`Constant`
+  - Workspace arena 与张量/临时缓冲池化，并在加载期折叠 `BatchNormalization` 的 scale/offset：预热后 `PredictOne`/`Predict` 零分配（DeepFM fixture 上 0 B/op、0 allocs/op），单行推理延迟约为旧逐算子分配路径的一半
   - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
   - 显式输入/输出契约：`InputSpec` / `OutputSpec` / `ValidateFeatureLayout`，`PlattParams` / `ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`（logit 模型先 sigmoid 再 Platt，各自最多执行一次）
   - opset 17 导出模型与 ONNX Runtime 数值对齐（容差 `1e-4`）；提供可选 `ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper
@@ -387,6 +388,7 @@ DeepFM 测试脚本（不依赖原项目配置或外部服务）：
 - `python testscripts/deepfm_train_export.py`：在合成数据上训练小型 DeepFM，导出两输入/单输入 ONNX 并与 ONNX Runtime 校验。
 - `python testscripts/deepfm_smoke_test.py`：端到端比对 Go `deepfm` 包（批量、`PredictOne`、Platt）与 ONNX Runtime。
 - `python deepfm/testdata/gen_fixtures.py`：重新生成 Go 测试 fixture 与黄金输出。
+- `python deepfm/testdata/gen_extra_ops.py`：重新生成扩展算子 fixture（`extra_*.onnx`、`extra_ops.json`）与 ONNX Runtime 黄金输出。
 
 命令行工具：
 - `go run ./cmd/xgb-inspect [-json] [-per-tree] [-importance weight|total_gain|gain|total_cover|cover] [-keep-stats] model.{json,ubj,onnx}`：检查模型格式、元信息、`best_iteration`、输出/特征契约、warnings、树深度/节点/叶子统计、特征重要性与支持状态（支持判定来自 `xgb.ProbeBytesWithOptions`）。
@@ -444,7 +446,7 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - `FeatureImportance` 汇总所有已加载树的节点统计，不乘 DART 树权重，与 sequoia-boost 统计方式一致。
 - CSR 输入要求 `indptr` 从 0 开始、单调不减，且 `indptr[rows] == len(values)`；重复列以首次出现为准。
 - scikit-learn 模型要求类别特征为数值（字符串/对象类别会被拒绝）；自定义 `init_` 预测器、自定义 loss、Pipeline 以及任意 Python 预处理器不支持，会返回明确错误。类别推理使用 pickle 中的 `OrdinalEncoder` 类别表。
-- DeepFM 推理支持图内算子限定在文档所列子集（已验证 opset 17）的 ONNX 模型：`Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Identity`/`Cast`/`Constant`。模型必须恰好有一个 float32 输出。训练态 `BatchNormalization`/`Dropout`、控制流、自定义 domain、external data 以及 `Where`/`Min`/`Max`/`Split`/`GatherElements` 会被拒绝并报出具体节点名。`.pt` checkpoint 不能直接加载，需先导出 ONNX。Platt 参数不在 ONNX 图内，需通过 `deepfm.ApplyPlatt` 后处理。
+- DeepFM 推理支持图内算子限定在文档所列子集的 ONNX 模型：`Gather`/`GatherElements`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`/`Expand`/`Tile`、`Split`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`/`Min`/`Max`、`Clip`、`ReduceSum`/`ReduceMean`、`Softmax`/`LogSoftmax`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`/`Gelu`/`Erf`/`HardSwish`/`Swish`/`Mish`/`Softplus`、`LayerNormalization`、`Identity`/`Cast`/`Constant`。模型必须恰好有一个 float32 输出。训练态 `BatchNormalization`/`Dropout`、控制流、自定义 domain、external data、`Where`、`ConstantOfShape`、`ReduceProd`/`ReduceMax`/`ReduceMin` 会被拒绝并报出具体节点名。`.pt` checkpoint 不能直接加载，需先导出 ONNX。Platt 参数不在 ONNX 图内，需通过 `deepfm.ApplyPlatt`、`deepfm.PlattParams` 或 `OutputSpec.CalibrateInPlace` 后处理。
 - `xgb.LoadError` 与支持等级作用于 `xgb` 包（根包对现代 JSON/UBJSON/ONNX 路径透传 `*xgb.LoadError`；旧版二进制错误仍为普通 error）。
 - 导出边界：`ExportONNX` 支持恒等/`binary:logitraw`、logistic（`binary:logistic` / `reg:logistic`）与 softmax 目标的标量数值树；拒绝 gblinear、vector-leaf、类别/成员分裂以及 exponential、hinge、squaredlog1p、quantile/expectile 等非线性目标。`ExportXGBoostJSON` 拒绝 vector-leaf、`split_type=2` 成员集合以及 `<`/`<=` 之外的比较算子（`<=` 阈值会经 nextafter 改写为严格 `<`）。
 - 阈值量化按特征把数值阈值舍入到 `levels+1` 个仿射级别并以反量化 float32 存储；叶子值不变，类别/EQ/NE 节点跳过。当前紧凑 arena 布局下该功能不会降低内存占用，请用 parity 门禁验证精度影响。

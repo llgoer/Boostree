@@ -33,7 +33,7 @@ func (m *Model) InputSpec() InputSpec {
 	if m == nil {
 		return InputSpec{}
 	}
-	ins := m.Inputs()
+	ins := m.inputs
 	if len(ins) == 1 {
 		return InputSpec{
 			Layout:    InputSingleInput,
@@ -127,7 +127,7 @@ func (m *Model) ValidateFeatureLayout(fields, numerics int) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported DeepFM input layout for a model with %d inputs", len(m.Inputs()))
+		return fmt.Errorf("unsupported DeepFM input layout for a model with %d inputs", len(m.inputs))
 	}
 }
 

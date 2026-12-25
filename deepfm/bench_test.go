@@ -32,6 +32,11 @@ func BenchmarkDeepFMPredictOne(b *testing.B) {
 	}
 	_ = out
 	oneOut := make([]float32, 1)
+	// Warm the workspace and feed scratch pools so reported allocations
+	// reflect steady state.
+	if err := m.PredictOne(one, oneOut, PredictOptions{}); err != nil {
+		b.Fatal(err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -63,6 +68,9 @@ func BenchmarkDeepFMPredictOneParallel(b *testing.B) {
 
 func BenchmarkDeepFMPredictBatch(b *testing.B) {
 	m, feeds, out := benchSetup(b)
+	if err := m.Predict(feeds, out, PredictOptions{}); err != nil {
+		b.Fatal(err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

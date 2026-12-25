@@ -5,8 +5,8 @@ import (
 	"math"
 )
 
-func broadcastMatrixStrides(batchShape, outBatch []int, matrixSize int) ([]int, error) {
-	st, err := broadcastStrides(batchShape, outBatch)
+func (w *workspace) broadcastMatrixStrides(batchShape, outBatch []int, matrixSize int) ([]int, error) {
+	st, err := w.broadcastStrides(batchShape, outBatch)
 	if err != nil {
 		return nil, err
 	}
@@ -16,7 +16,7 @@ func broadcastMatrixStrides(batchShape, outBatch []int, matrixSize int) ([]int, 
 	return st, nil
 }
 
-func evalMatMul(ins []*Tensor) (*Tensor, error) {
+func evalMatMul(w *workspace, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
 		return nil, fmt.Errorf("MatMul requires two inputs")
 	}
@@ -24,15 +24,19 @@ func evalMatMul(ins []*Tensor) (*Tensor, error) {
 	if a.DType != Float32 || b.DType != Float32 {
 		return nil, fmt.Errorf("MatMul only supports float32 inputs (got %s and %s)", a.DType, b.DType)
 	}
-	aShape := append([]int(nil), a.Shape...)
-	bShape := append([]int(nil), b.Shape...)
+	aShape := a.Shape
+	bShape := b.Shape
 	squeezeA, squeezeB := false, false
 	if len(aShape) == 1 {
-		aShape = []int{1, aShape[0]}
+		sh := w.allocInts(2)
+		sh[0], sh[1] = 1, aShape[0]
+		aShape = sh
 		squeezeA = true
 	}
 	if len(bShape) == 1 {
-		bShape = []int{bShape[0], 1}
+		sh := w.allocInts(2)
+		sh[0], sh[1] = bShape[0], 1
+		bShape = sh
 		squeezeB = true
 	}
 	if len(aShape) < 2 || len(bShape) < 2 {
@@ -47,19 +51,25 @@ func evalMatMul(ins []*Tensor) (*Tensor, error) {
 	}
 	batchA := aShape[:len(aShape)-2]
 	batchB := bShape[:len(bShape)-2]
-	batchOut, err := broadcastShape(batchA, batchB)
+	batchOut, err := w.broadcastShape(batchA, batchB)
 	if err != nil {
 		return nil, err
 	}
-	outShape := make([]int, 0, len(batchOut)+2)
-	outShape = append(outShape, batchOut...)
+	outShapeBuf := w.allocInts(len(batchOut) + 2)
+	outN := 0
+	for _, d := range batchOut {
+		outShapeBuf[outN] = d
+		outN++
+	}
 	if !squeezeA {
-		outShape = append(outShape, M)
+		outShapeBuf[outN] = M
+		outN++
 	}
 	if !squeezeB {
-		outShape = append(outShape, N)
+		outShapeBuf[outN] = N
+		outN++
 	}
-	out, err := newTensor(Float32, outShape)
+	out, err := w.newTensor(Float32, outShapeBuf[:outN])
 	if err != nil {
 		return nil, err
 	}
@@ -71,15 +81,15 @@ func evalMatMul(ins []*Tensor) (*Tensor, error) {
 	if batchCount == 0 {
 		return out, nil
 	}
-	stA, err := broadcastMatrixStrides(batchA, batchOut, M*K)
+	stA, err := w.broadcastMatrixStrides(batchA, batchOut, M*K)
 	if err != nil {
 		return nil, err
 	}
-	stB, err := broadcastMatrixStrides(batchB, batchOut, K*N)
+	stB, err := w.broadcastMatrixStrides(batchB, batchOut, K*N)
 	if err != nil {
 		return nil, err
 	}
-	coords := make([]int, len(batchOut))
+	coords := w.allocIntsZero(len(batchOut))
 	offA, offB := 0, 0
 	for bi := 0; bi < batchCount; bi++ {
 		outBase := bi * matSize
@@ -96,22 +106,12 @@ func evalMatMul(ins []*Tensor) (*Tensor, error) {
 		if bi+1 == batchCount {
 			break
 		}
-		for d := len(batchOut) - 1; d >= 0; d-- {
-			coords[d]++
-			offA += stA[d]
-			offB += stB[d]
-			if coords[d] < batchOut[d] {
-				break
-			}
-			coords[d] = 0
-			offA -= stA[d] * batchOut[d]
-			offB -= stB[d] * batchOut[d]
-		}
+		offA, offB = advanceBroadcast(coords, batchOut, stA, stB, offA, offB)
 	}
 	return out, nil
 }
 
-func evalGemm(st *step, ins []*Tensor) (*Tensor, error) {
+func evalGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
 		return nil, fmt.Errorf("Gemm requires A and B inputs")
 	}
@@ -149,7 +149,9 @@ func evalGemm(st *step, ins []*Tensor) (*Tensor, error) {
 	if K != K2 {
 		return nil, fmt.Errorf("Gemm inner dimension mismatch: %d vs %d", K, K2)
 	}
-	out, err := newTensor(Float32, []int{M, N})
+	outShape := w.allocInts(2)
+	outShape[0], outShape[1] = M, N
+	out, err := w.newTensor(Float32, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +164,7 @@ func evalGemm(st *step, ins []*Tensor) (*Tensor, error) {
 	}
 	var cStrides []int
 	if c != nil {
-		cStrides, err = broadcastStrides(c.Shape, []int{M, N})
+		cStrides, err = w.broadcastStrides(c.Shape, outShape)
 		if err != nil {
 			return nil, fmt.Errorf("Gemm C shape %v cannot broadcast to [%d,%d]: %w", c.Shape, M, N, err)
 		}
@@ -217,46 +219,100 @@ func scalarTruthy(t *Tensor) (bool, error) {
 	}
 }
 
-func evalBatchNormalization(st *step, ins []*Tensor, outCount int) ([]*Tensor, error) {
+// precomputeBatchNorm folds constant BatchNormalization parameters into
+// precomputed scale/offset vectors at load time (eval inference only).
+func precomputeBatchNorm(steps []step, consts []*Tensor) {
+	for si := range steps {
+		st := &steps[si]
+		if st.opType != "BatchNormalization" || len(st.inputs) < 5 {
+			continue
+		}
+		scaleRef, biasRef, meanRef, varRef := st.inputs[1], st.inputs[2], st.inputs[3], st.inputs[4]
+		if scaleRef.kind != refConst || biasRef.kind != refConst || meanRef.kind != refConst || varRef.kind != refConst {
+			continue
+		}
+		if scaleRef.idx < 0 || biasRef.idx < 0 || meanRef.idx < 0 || varRef.idx < 0 ||
+			scaleRef.idx >= len(consts) || biasRef.idx >= len(consts) || meanRef.idx >= len(consts) || varRef.idx >= len(consts) {
+			continue
+		}
+		scale, bias, mean, variance := consts[scaleRef.idx], consts[biasRef.idx], consts[meanRef.idx], consts[varRef.idx]
+		if scale == nil || bias == nil || mean == nil || variance == nil {
+			continue
+		}
+		if scale.DType != Float32 || bias.DType != Float32 || mean.DType != Float32 || variance.DType != Float32 {
+			continue
+		}
+		C := scale.Numel()
+		if C <= 0 || bias.Numel() != C || mean.Numel() != C || variance.Numel() != C {
+			continue
+		}
+		mode, err := attrInt(st.attrs, "training_mode", 0)
+		if err != nil || mode != 0 {
+			continue
+		}
+		eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
+		if err != nil {
+			continue
+		}
+		a := make([]float32, C)
+		b := make([]float32, C)
+		for c := 0; c < C; c++ {
+			den := math.Sqrt(float64(variance.F32[c] + eps))
+			ac := float32(float64(scale.F32[c]) / den)
+			a[c] = ac
+			b[c] = bias.F32[c] - mean.F32[c]*ac
+		}
+		st.precompA = a
+		st.precompB = b
+	}
+}
+
+func evalBatchNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tensor) error {
 	if len(ins) < 5 || ins[0] == nil || ins[1] == nil || ins[2] == nil || ins[3] == nil || ins[4] == nil {
-		return nil, fmt.Errorf("BatchNormalization requires 5 inputs")
+		return fmt.Errorf("BatchNormalization requires 5 inputs")
 	}
 	x, scale, bias, mean, variance := ins[0], ins[1], ins[2], ins[3], ins[4]
-	for i, t := range []*Tensor{x, scale, bias, mean, variance} {
-		if t.DType != Float32 {
-			return nil, fmt.Errorf("BatchNormalization input %d must be float32, got %s", i, t.DType)
+	params := [5]*Tensor{x, scale, bias, mean, variance}
+	for i := range params {
+		if params[i].DType != Float32 {
+			return fmt.Errorf("BatchNormalization input %d must be float32, got %s", i, params[i].DType)
 		}
 	}
 	if len(x.Shape) < 2 {
-		return nil, fmt.Errorf("BatchNormalization input rank must be >= 2, got %v", x.Shape)
+		return fmt.Errorf("BatchNormalization input rank must be >= 2, got %v", x.Shape)
 	}
 	mode, err := attrInt(st.attrs, "training_mode", 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if mode != 0 {
-		return nil, fmt.Errorf("BatchNormalization training_mode=%d is not supported (eval inference only)", mode)
+		return fmt.Errorf("BatchNormalization training_mode=%d is not supported (eval inference only)", mode)
 	}
 	eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	C := x.Shape[1]
 	if scale.Numel() != C || bias.Numel() != C || mean.Numel() != C || variance.Numel() != C {
-		return nil, fmt.Errorf("BatchNormalization parameter length mismatch for C=%d (scale=%d bias=%d mean=%d var=%d)",
+		return fmt.Errorf("BatchNormalization parameter length mismatch for C=%d (scale=%d bias=%d mean=%d var=%d)",
 			C, scale.Numel(), bias.Numel(), mean.Numel(), variance.Numel())
 	}
-	out, err := newTensor(Float32, x.Shape)
+	out, err := w.newTensor(Float32, x.Shape)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	a := make([]float32, C)
-	b := make([]float32, C)
-	for c := 0; c < C; c++ {
-		den := math.Sqrt(float64(variance.F32[c] + eps))
-		ac := float32(float64(scale.F32[c]) / den)
-		a[c] = ac
-		b[c] = bias.F32[c] - mean.F32[c]*ac
+	var a, b []float32
+	if len(st.precompA) == C && len(st.precompB) == C {
+		a, b = st.precompA, st.precompB
+	} else {
+		a = w.allocF32Raw(C)
+		b = w.allocF32Raw(C)
+		for c := 0; c < C; c++ {
+			den := math.Sqrt(float64(variance.F32[c] + eps))
+			ac := float32(float64(scale.F32[c]) / den)
+			a[c] = ac
+			b[c] = bias.F32[c] - mean.F32[c]*ac
+		}
 	}
 	rows := x.Shape[0]
 	inner := 1
@@ -275,19 +331,24 @@ func evalBatchNormalization(st *step, ins []*Tensor, outCount int) ([]*Tensor, e
 			}
 		}
 	}
-	outs := []*Tensor{out}
-	if outCount > 1 {
+	outs[0] = out
+	if len(outs) > 1 {
 		// Opset 15 defines optional running_mean/running_var outputs. In eval
 		// inference they are unchanged inputs.
-		if outCount != 3 {
-			return nil, fmt.Errorf("BatchNormalization supports 1 or 3 outputs, got %d", outCount)
+		if len(outs) != 3 {
+			return fmt.Errorf("BatchNormalization supports 1 or 3 outputs, got %d", len(outs))
 		}
-		outs = append(outs, mean.Clone(), variance.Clone())
+		if outs[1], err = w.cloneTensor(mean); err != nil {
+			return err
+		}
+		if outs[2], err = w.cloneTensor(variance); err != nil {
+			return err
+		}
 	}
-	return outs, nil
+	return nil
 }
 
-func evalDropout(st *step, ins []*Tensor, outCount int) ([]*Tensor, error) {
+func evalDropout(w *workspace, st *step, ins []*Tensor, outCount int) (*Tensor, error) {
 	if len(ins) < 1 || ins[0] == nil {
 		return nil, fmt.Errorf("Dropout requires input")
 	}
@@ -308,9 +369,5 @@ func evalDropout(st *step, ins []*Tensor, outCount int) ([]*Tensor, error) {
 	if outCount > 1 {
 		return nil, fmt.Errorf("Dropout mask output is not supported")
 	}
-	view, err := ins[0].view(ins[0].Shape)
-	if err != nil {
-		return nil, err
-	}
-	return []*Tensor{view}, nil
+	return w.view(ins[0], ins[0].Shape)
 }
