@@ -544,3 +544,7 @@ Single thread:
 - Export boundaries: `ExportONNX` supports scalar numeric trees for identity/`binary:logitraw`, logistic (`binary:logistic` / `reg:logistic`) and softmax objectives; gblinear, vector-leaf, categorical/membership splits and nonlinear objectives (exponential, hinge, squaredlog1p, quantile/expectile) are rejected. `ExportXGBoostJSON` rejects vector-leaf trees, `split_type=2` membership sets and comparison operators other than `<`/`<=` (and rewrites `<=` thresholds to strict `<` via nextafter).
 - Threshold quantization rounds numeric thresholds to `levels+1` affine levels per feature and stores dequantized float32 values; leaf values are untouched and categorical/EQ/NE nodes are skipped. In the current compact arena layout this does not reduce memory footprint, so use the parity gate to validate any accuracy tradeoff.
 - `cmd/compare` currently supports single-output metrics for `auc`/`logloss`/`rmse`/`mae`/`brier`, multiclass probabilities for `mlogloss`/`accuracy`, and binary `accuracy`; regression `accuracy` and multi-output regression metrics are rejected.
+
+## Contact
+
+64703666(at)qq.com

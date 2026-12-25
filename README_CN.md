@@ -451,3 +451,7 @@ API 变更与向后兼容说明见 [NOTES.md](NOTES.md)。
 - 导出边界：`ExportONNX` 支持恒等/`binary:logitraw`、logistic（`binary:logistic` / `reg:logistic`）与 softmax 目标的标量数值树；拒绝 gblinear、vector-leaf、类别/成员分裂以及 exponential、hinge、squaredlog1p、quantile/expectile 等非线性目标。`ExportXGBoostJSON` 拒绝 vector-leaf、`split_type=2` 成员集合以及 `<`/`<=` 之外的比较算子（`<=` 阈值会经 nextafter 改写为严格 `<`）。
 - 阈值量化按特征把数值阈值舍入到 `levels+1` 个仿射级别并以反量化 float32 存储；叶子值不变，类别/EQ/NE 节点跳过。当前紧凑 arena 布局下该功能不会降低内存占用，请用 parity 门禁验证精度影响。
 - `cmd/compare` 当前支持单输出指标 `auc`/`logloss`/`rmse`/`mae`/`brier`、多分类 `mlogloss`/`accuracy` 以及二分类 `accuracy`；拒绝回归 `accuracy` 与多输出回归指标。
+
+## 联系方式
+
+64703666(at)qq.com
