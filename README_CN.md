@@ -60,7 +60,8 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
 - DeepFM ONNX 神经图推理（`deepfm` 包）：
   - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`/`GatherElements`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`/`Expand`/`Tile`、`Split`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`/`Min`/`Max`、`Clip`、`ReduceSum`/`ReduceMean`、`Softmax`/`LogSoftmax`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`/`Gelu`/`Erf`/`HardSwish`/`Swish`/`Mish`/`Softplus`、`Dropout`（推理态）、`LayerNormalization`、`Identity`/`Cast`/`Constant`
-  - Workspace arena 与张量/临时缓冲池化，加载期折叠 `BatchNormalization`、消除 `Identity` 别名并融合 `Gemm → BatchNormalization → 激活` 链；预热后 `PredictOne`/`Predict` 零分配（DeepFM fixture 上 0 B/op、0 allocs/op），单行推理延迟约为旧逐算子分配路径的一半
+  - Workspace arena 与张量/临时缓冲池化，加载期折叠 `BatchNormalization`、消除 `Identity` 别名、融合 `Gemm → BatchNormalization → 激活` 链、预编译热路径属性、为 `transB=1` 常量权重预转置 B，并复用张量形状/元素数缓存；预热后 `PredictOne`/`Predict` 零分配（DeepFM fixture 上 0 B/op、0 allocs/op），单行推理约 6–8 µs/op（基线 ~32 µs/op）
+  - 逐元素广播标量/同形/行向量快路径、2D `MatMul` k-major 累加、末轴 `Slice` 连续拷贝与连续轴 `ReduceSum`/`ReduceMean` 快路径；批量并行路径复用任务/结果池，64 行 `Workers=4` 降至 64 B/op、4 allocs/op
   - 批量 `Predict` 支持按行并行（`PredictOptions.Workers`；`0` 自动，仅在动态 batch 且行间无耦合的计算图上启用，batch≥32 时分块并行；`PredictOne` 与固定 batch 模型始终串行，含 batch 轴归约的图自动回退串行）
   - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
   - 显式输入/输出契约：`InputSpec` / `OutputSpec` / `ValidateFeatureLayout`，`PlattParams` / `ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`（logit 模型先 sigmoid 再 Platt，各自最多执行一次）

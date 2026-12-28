@@ -85,22 +85,19 @@ func (w *workspace) retainedBytes() int64 {
 }
 
 func (w *workspace) prepareSlices(m *Model) {
+	// Every slot is overwritten by its producer step before any consumer reads
+	// it, and every step input buffer entry is overwritten by resolveRef, so
+	// the previous call's pointers do not need to be cleared here.
 	if cap(w.vals) < m.numSlots {
 		w.vals = make([]*Tensor, m.numSlots)
 	} else {
 		w.vals = w.vals[:m.numSlots]
-	}
-	for i := range w.vals {
-		w.vals[i] = nil
 	}
 	maxIn := m.maxInputs
 	if cap(w.ins) < maxIn {
 		w.ins = make([]*Tensor, maxIn)
 	} else {
 		w.ins = w.ins[:maxIn]
-	}
-	for i := range w.ins {
-		w.ins[i] = nil
 	}
 	if cap(w.stepOuts) < maxStepOutputs {
 		w.stepOuts = make([]*Tensor, maxStepOutputs)
@@ -119,10 +116,10 @@ func (w *workspace) nextTensor() *Tensor {
 		t := w.tensors[w.nTensors]
 		w.nTensors++
 		t.DType = 0
-		t.Shape = nil
 		t.F32 = nil
 		t.I32 = nil
 		t.I64 = nil
+		t.numelValid = false
 		return t
 	}
 	t := &Tensor{}
@@ -132,14 +129,65 @@ func (w *workspace) nextTensor() *Tensor {
 }
 
 // newTensor allocates a zero-initialized tensor backed by the workspace arenas.
+func tensorNumelChecked(shape []int) (int, error) {
+	n := 1
+	for _, d := range shape {
+		if d < 0 {
+			return 0, fmt.Errorf("invalid tensor shape %v", shape)
+		}
+		n *= d
+	}
+	return n, nil
+}
+
+func assignTensorShape(t *Tensor, shape []int, numel int) {
+	n := len(shape)
+	if n == 0 {
+		t.Shape = nil
+		t.cachedNumel = numel
+		t.numelValid = true
+		return
+	}
+	// Reuse the previous call's shape storage when the shape is unchanged;
+	// this is the steady state for single-row inference.
+	if len(t.Shape) == n {
+		same := true
+		for i := 0; i < n; i++ {
+			if t.Shape[i] != shape[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			t.cachedNumel = numel
+			t.numelValid = true
+			return
+		}
+	}
+	if n <= len(t.shapeSmall) {
+		s := t.shapeSmall[:n]
+		copy(s, shape)
+		t.Shape = s
+	} else {
+		if cap(t.shapeAlloc) < n {
+			t.shapeAlloc = make([]int, n)
+		}
+		s := t.shapeAlloc[:n]
+		copy(s, shape)
+		t.Shape = s
+	}
+	t.cachedNumel = numel
+	t.numelValid = true
+}
+
 func (w *workspace) newTensor(dtype DType, shape []int) (*Tensor, error) {
-	if shapeNumel(shape) < 0 {
-		return nil, fmt.Errorf("invalid tensor shape %v", shape)
+	n, err := tensorNumelChecked(shape)
+	if err != nil {
+		return nil, err
 	}
 	t := w.nextTensor()
 	t.DType = dtype
-	t.Shape = w.cloneInts(shape)
-	n := t.Numel()
+	assignTensorShape(t, shape, n)
 	switch dtype {
 	case Float32:
 		if n > 0 {
@@ -162,13 +210,13 @@ func (w *workspace) newTensor(dtype DType, shape []int) (*Tensor, error) {
 // newTensorUninit allocates a tensor backed by the workspace arenas without
 // clearing its data. Callers must write every element before returning it.
 func (w *workspace) newTensorUninit(dtype DType, shape []int) (*Tensor, error) {
-	if shapeNumel(shape) < 0 {
-		return nil, fmt.Errorf("invalid tensor shape %v", shape)
+	n, err := tensorNumelChecked(shape)
+	if err != nil {
+		return nil, err
 	}
 	t := w.nextTensor()
 	t.DType = dtype
-	t.Shape = w.cloneInts(shape)
-	n := t.Numel()
+	assignTensorShape(t, shape, n)
 	switch dtype {
 	case Float32:
 		if n > 0 {
@@ -198,7 +246,7 @@ func (w *workspace) view(x *Tensor, shape []int) (*Tensor, error) {
 	}
 	t := w.nextTensor()
 	t.DType = x.DType
-	t.Shape = w.cloneInts(shape)
+	assignTensorShape(t, shape, x.Numel())
 	t.F32 = x.F32
 	t.I32 = x.I32
 	t.I64 = x.I64
@@ -264,6 +312,7 @@ func (w *workspace) sliceFeeds(feeds []*Tensor, start, rows, batch int) []*Tenso
 		t := &w.subTensors[i]
 		t.DType = f.DType
 		t.Shape = sh
+		t.numelValid = false
 		t.F32 = nil
 		t.I32 = nil
 		t.I64 = nil

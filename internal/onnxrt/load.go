@@ -65,6 +65,29 @@ type step struct {
 	fusedBN       bool
 	fusedAct      string
 	fusedActAlpha float32
+	// precompBT holds a load-time transposed copy of a constant Gemm B
+	// matrix when transB=1, enabling contiguous k-major accumulation.
+	precompBT []float32
+
+	// Precompiled hot attributes (see compileStepAttrs) so the inference path
+	// does not look up attribute maps on every call.
+	axis         int64
+	axisSet      bool
+	keepdims     int64
+	noopEmpty    int64
+	allowZero    int64
+	alpha        float32
+	beta         float32
+	transA       int64
+	transB       int64
+	epsilon      float32
+	trainingMode int64
+	castTo       int64
+	clipMin      float32
+	clipMax      float32
+	clipMinSet   bool
+	clipMaxSet   bool
+	geluApprox   string
 }
 
 // Model is a compiled, immutable ONNX subset model.
@@ -329,6 +352,9 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := compileStepAttrs(steps); err != nil {
+		return nil, err
+	}
 
 	// Resolve graph outputs.
 	outputRefs := make([]inputRef, len(pm.Graph.Outputs))
@@ -344,6 +370,7 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 	// constant initializers to BatchNormalization folding), fold constant BN
 	// parameters, then fuse Gemm -> BN -> activation chains.
 	steps, outputRefs = foldIdentityAliases(steps, outputRefs, nextSlot)
+	precomputeGemmTranspose(steps, consts)
 	precomputeBatchNorm(steps, consts)
 	steps = fuseGemmChains(steps, outputRefs, nextSlot)
 	slotProducer = rebuildSlotProducer(steps, nextSlot)

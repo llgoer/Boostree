@@ -26,7 +26,9 @@
   - 新增 `Model.OutputSpec()`（`DeepFMOutputKind`：`probability` / `logit`，通过追踪图输出生产者并穿透无状态包装节点识别）、`PlattParams`、`ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`，保证 sigmoid（如为 logit 模型）与 Platt 校准各只执行一次。
 - DeepFM 推理性能与算子覆盖：
   - `internal/onnxrt` 改为基于池化 `workspace` 执行（float32/int64/int32 数据与 int 元数据的 bump arena、可复用张量头、按次复用的 slot/输入/输出切片），并在加载期折叠常量 `BatchNormalization` 的 scale/offset；`deepfm.PredictOne`/`Predict` 复用输入编码 scratch，`PredictInto` 避免返回 shape 的分配。
-  - DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op、0 allocs/op`（原来是 ~10 KB、293 allocs/op）；参考机器上 `PredictOne` 延迟由 ~32 µs 降至 ~12–16 µs（并行 ~4 µs）。
+  - DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op、0 allocs/op`（原来是 ~10 KB、293 allocs/op）；参考机器上 `PredictOne` 延迟由 ~32 µs 降至 ~6–8 µs（并发单行 ~2.6–3.3 µs，8 行批量 ~18 µs）。
+  - 进一步热路径优化：预编译 step 属性（不再每次查属性 map）、为 `transB=1` 常量 Gemm 权重加载期预转置、复用张量形状/元素数缓存、未清零张量分配、逐元素标量/同形/行向量快路径（含 2 次幂 `x*x` 精确处理）、2D `MatMul` k-major 累加、末轴 `Slice` 连续拷贝与连续轴 `ReduceSum`/`ReduceMean`。
+  - 并行分块任务/结果池化：64 行 `Workers=4` 批量推理由 808 B/op、15 allocs/op 降至 64 B/op、4 allocs/op。
   - 新增常见 DeepFM/神经算子：`Softmax`、`LogSoftmax`、`Min`、`Max`、`Expand`、`Tile`、`Split`（split sizes 输入/属性/`num_outputs`）、`GatherElements`、`LayerNormalization`（1 或 3 输出）、`Gelu`（`none`/`tanh`）、`Erf`、`HardSwish`、`Swish`、`Mish`、`Softplus`；新增 fixture 与 ORT 黄金输出位于 `deepfm/testdata/extra_*`（`gen_extra_ops.py`）。
 - ONNX 支持扩展：
   - 新增 `TreeEnsemble`（ai.onnx.ml opset 5），支持数值比较模式、基于精确浮点 `membership_values` 的 `BRANCH_MEMBER`、缺失值路由、`SUM` / `AVERAGE` 聚合、多目标输出与后处理。
@@ -39,7 +41,7 @@
   - 提供 `deepfm.Load` / `LoadBytes` / `LoadReader`、`Info` / `Inputs` / `Outputs`、`ValidateInputs`、`OutputShape`、`Predict` 与单行 `PredictOne`；支持两输入（`x_cat` + `x_num`）与单输入 DeepFM 布局、动态 batch、`ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper。
   - 生成黄金 fixture 并与 ONNX Runtime 对齐（容差 `1e-4`）；新增基准测试与并发推理测试。
   - 加载期图化简：消除 `Identity` 别名、折叠常量 `BatchNormalization` 参数、融合 `Gemm → BatchNormalization → 激活` 链，并对完全覆写的输出使用未清零张量分配。
-  - 批量 `Predict` 支持 `PredictOptions.Workers` 按行并行（`0` 自动，仅动态 batch 且行间无耦合的计算图在 batch ≥ 32 时启用；静态分析器拒绝 batch 轴归约/混合并回退串行；`PredictOne` 与固定 batch 模型始终串行）。
+  - 批量 `Predict` 支持 `PredictOptions.Workers` 按行并行（`0` 自动，仅动态 batch 且行间无耦合的计算图在 batch ≥ 32 时启用；静态分析器拒绝 batch 轴归约/混合并回退串行；`PredictOne` 与固定 batch 模型始终串行；池化分块任务/结果使稳态开销保持 4 allocs/op）。
   - 独立测试脚本：`testscripts/deepfm_train_export.py`（合成数据训练、导出两输入/单输入 ONNX 并做 ONNX Runtime 校验）与 `testscripts/deepfm_smoke_test.py`（Go `deepfm` 与 ONNX Runtime 端到端一致性）；`deepfm/testdata/gen_fixtures.py` 复用该独立导出脚本。
 - 加固 scikit-learn 预处理：不支持的 `ColumnTransformer` transformer（如 `StandardScaler`、`np.log1p`）现在会明确报错，不再当作透传；修复 `ColumnTransformer.transformers_` 依赖的 pickle 协议 4 list memo 更新。
 - 现代 XGBoost API：

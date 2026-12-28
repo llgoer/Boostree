@@ -185,6 +185,169 @@ func fuseGemmChains(steps []step, outputRefs []inputRef, numSlots int) []step {
 	return out
 }
 
+// precomputeGemmTranspose materializes a transposed copy of constant Gemm B
+// weights (transB=1) up to a modest size cap so inference can accumulate over
+// contiguous rows in k-major order. Arithmetic order per output is unchanged.
+func precomputeGemmTranspose(steps []step, consts []*Tensor) {
+	const maxTransposeElems = 1 << 20
+	for i := range steps {
+		st := &steps[i]
+		if st.opType != "Gemm" || st.transB == 0 || len(st.inputs) < 2 {
+			continue
+		}
+		ref := st.inputs[1]
+		if ref.kind != refConst || ref.idx < 0 || ref.idx >= len(consts) {
+			continue
+		}
+		b := consts[ref.idx]
+		if b == nil || b.DType != Float32 || len(b.Shape) != 2 {
+			continue
+		}
+		N, K := b.Shape[0], b.Shape[1]
+		if N <= 0 || K <= 0 || int64(N)*int64(K) > maxTransposeElems || len(b.F32) < N*K {
+			continue
+		}
+		bt := make([]float32, N*K)
+		for n := 0; n < N; n++ {
+			row := b.F32[n*K : (n+1)*K]
+			for k := 0; k < K; k++ {
+				bt[k*N+n] = row[k]
+			}
+		}
+		st.precompBT = bt
+	}
+}
+
+// compileStepAttrs resolves the attributes read on the hot inference path into
+// typed step fields. It runs after static validation, so attribute type errors
+// have already been reported.
+func compileStepAttrs(steps []step) error {
+	for i := range steps {
+		st := &steps[i]
+		switch st.opType {
+		case "Gather", "GatherElements", "Split":
+			v, err := attrInt(st.attrs, "axis", 0)
+			if err != nil {
+				return err
+			}
+			st.axis = v
+			_, st.axisSet = st.attrs["axis"]
+		case "Concat":
+			v, err := attrInt(st.attrs, "axis", 0)
+			if err != nil {
+				return err
+			}
+			st.axis = v
+			_, st.axisSet = st.attrs["axis"]
+		case "Flatten":
+			v, err := attrInt(st.attrs, "axis", 1)
+			if err != nil {
+				return err
+			}
+			st.axis = v
+		case "Softmax", "LogSoftmax":
+			def := int64(-1)
+			if st.opset > 0 && st.opset < 13 {
+				def = 1
+			}
+			v, err := attrInt(st.attrs, "axis", def)
+			if err != nil {
+				return err
+			}
+			st.axis = v
+		case "LayerNormalization":
+			v, err := attrInt(st.attrs, "axis", -1)
+			if err != nil {
+				return err
+			}
+			st.axis = v
+			eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
+			if err != nil {
+				return err
+			}
+			st.epsilon = eps
+		case "ReduceSum", "ReduceMean":
+			kd, err := attrInt(st.attrs, "keepdims", 1)
+			if err != nil {
+				return err
+			}
+			noop, err := attrInt(st.attrs, "noop_with_empty_axes", 0)
+			if err != nil {
+				return err
+			}
+			st.keepdims, st.noopEmpty = kd, noop
+		case "Reshape":
+			v, err := attrInt(st.attrs, "allowzero", 0)
+			if err != nil {
+				return err
+			}
+			st.allowZero = v
+		case "Gemm":
+			a, err := attrFloat(st.attrs, "alpha", 1)
+			if err != nil {
+				return err
+			}
+			b, err := attrFloat(st.attrs, "beta", 1)
+			if err != nil {
+				return err
+			}
+			ta, err := attrInt(st.attrs, "transA", 0)
+			if err != nil {
+				return err
+			}
+			tb, err := attrInt(st.attrs, "transB", 0)
+			if err != nil {
+				return err
+			}
+			st.alpha, st.beta, st.transA, st.transB = a, b, ta, tb
+		case "BatchNormalization":
+			mode, err := attrInt(st.attrs, "training_mode", 0)
+			if err != nil {
+				return err
+			}
+			eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
+			if err != nil {
+				return err
+			}
+			st.trainingMode, st.epsilon = mode, eps
+		case "Dropout":
+			mode, err := attrInt(st.attrs, "training_mode", 0)
+			if err != nil {
+				return err
+			}
+			st.trainingMode = mode
+		case "Cast":
+			v, err := attrInt(st.attrs, "to", 0)
+			if err != nil {
+				return err
+			}
+			st.castTo = v
+		case "LeakyRelu":
+			v, err := attrFloat(st.attrs, "alpha", 0.01)
+			if err != nil {
+				return err
+			}
+			st.alpha = v
+		case "Gelu":
+			v, err := attrString(st.attrs, "approximate", "none")
+			if err != nil {
+				return err
+			}
+			st.geluApprox = v
+		case "Clip":
+			if a, ok := st.attrs["min"]; ok && a.HasF {
+				st.clipMinSet = true
+				st.clipMin = a.F
+			}
+			if a, ok := st.attrs["max"]; ok && a.HasF {
+				st.clipMaxSet = true
+				st.clipMax = a.F
+			}
+		}
+	}
+	return nil
+}
+
 func rebuildSlotProducer(steps []step, numSlots int) []int {
 	sp := make([]int, numSlots)
 	for i := range sp {

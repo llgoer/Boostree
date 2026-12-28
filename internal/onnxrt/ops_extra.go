@@ -39,10 +39,7 @@ func evalGelu(w *workspace, st *step, x *Tensor) (*Tensor, error) {
 	if x == nil || x.DType != Float32 {
 		return nil, fmt.Errorf("Gelu requires float32 input")
 	}
-	approx, err := attrString(st.attrs, "approximate", "none")
-	if err != nil {
-		return nil, err
-	}
+	approx := st.geluApprox
 	if approx != "none" && approx != "tanh" {
 		return nil, fmt.Errorf("unsupported Gelu approximate %q", approx)
 	}
@@ -93,15 +90,7 @@ func evalSoftmax(w *workspace, st *step, ins []*Tensor, logMode bool) (*Tensor, 
 		return nil, fmt.Errorf("%s requires rank >= 1 input", st.opType)
 	}
 	legacy := st.opset > 0 && st.opset < 13
-	defaultAxis := int64(-1)
-	if legacy {
-		defaultAxis = 1
-	}
-	axisRaw, err := attrInt(st.attrs, "axis", defaultAxis)
-	if err != nil {
-		return nil, err
-	}
-	axis, err := normalizeAxis(axisRaw, rank)
+	axis, err := normalizeAxis(st.axis, rank)
 	if err != nil {
 		return nil, err
 	}
@@ -286,18 +275,11 @@ func evalLayerNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tenso
 	if rank == 0 {
 		return fmt.Errorf("LayerNormalization requires rank >= 1 input")
 	}
-	axisRaw, err := attrInt(st.attrs, "axis", -1)
+	axis, err := normalizeAxis(st.axis, rank)
 	if err != nil {
 		return err
 	}
-	axis, err := normalizeAxis(axisRaw, rank)
-	if err != nil {
-		return err
-	}
-	if _, err := attrFloat(st.attrs, "epsilon", 1e-5); err != nil {
-		return err
-	}
-	eps, _ := attrFloat(st.attrs, "epsilon", 1e-5)
+	eps := st.epsilon
 	normSize := 1
 	for _, d := range x.Shape[axis:] {
 		normSize *= d
@@ -523,11 +505,7 @@ func evalGatherElements(w *workspace, st *step, ins []*Tensor) (*Tensor, error) 
 	if rank == 0 {
 		return nil, fmt.Errorf("GatherElements requires rank >= 1 inputs")
 	}
-	axisRaw, err := attrInt(st.attrs, "axis", 0)
-	if err != nil {
-		return nil, err
-	}
-	axis, err := normalizeAxis(axisRaw, rank)
+	axis, err := normalizeAxis(st.axis, rank)
 	if err != nil {
 		return nil, err
 	}
@@ -622,11 +600,7 @@ func evalSplit(w *workspace, st *step, ins []*Tensor, outs []*Tensor) error {
 	if nOut == 0 {
 		return fmt.Errorf("Split requires at least one output")
 	}
-	axisRaw, err := attrInt(st.attrs, "axis", 0)
-	if err != nil {
-		return err
-	}
-	axis, err := normalizeAxis(axisRaw, len(x.Shape))
+	axis, err := normalizeAxis(st.axis, len(x.Shape))
 	if err != nil {
 		return err
 	}

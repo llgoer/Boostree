@@ -24,6 +24,46 @@ func evalMatMul(w *workspace, ins []*Tensor) (*Tensor, error) {
 	if a.DType != Float32 || b.DType != Float32 {
 		return nil, fmt.Errorf("MatMul only supports float32 inputs (got %s and %s)", a.DType, b.DType)
 	}
+	// Common 2D case: k-major accumulation over contiguous B rows.
+	if len(a.Shape) == 2 && len(b.Shape) == 2 {
+		M, K, N := a.Shape[0], a.Shape[1], b.Shape[1]
+		if b.Shape[0] != K {
+			return nil, fmt.Errorf("MatMul inner dimension mismatch: %d vs %d", K, b.Shape[0])
+		}
+		outShape := w.allocInts(2)
+		outShape[0], outShape[1] = M, N
+		out, err := w.newTensorUninit(Float32, outShape)
+		if err != nil {
+			return nil, err
+		}
+		if M == 0 || N == 0 {
+			return out, nil
+		}
+		if K == 0 {
+			clear(out.F32)
+			return out, nil
+		}
+		for m := 0; m < M; m++ {
+			dst := out.F32[m*N : (m+1)*N]
+			clear(dst)
+			aRow := a.F32[m*K : (m+1)*K]
+			for k := 0; k < K; k++ {
+				av := aRow[k]
+				bRow := b.F32[k*N : (k+1)*N]
+				n := 0
+				for ; n+4 <= N; n += 4 {
+					dst[n] += av * bRow[n]
+					dst[n+1] += av * bRow[n+1]
+					dst[n+2] += av * bRow[n+2]
+					dst[n+3] += av * bRow[n+3]
+				}
+				for ; n < N; n++ {
+					dst[n] += av * bRow[n]
+				}
+			}
+		}
+		return out, nil
+	}
 	aShape := a.Shape
 	bShape := b.Shape
 	squeezeA, squeezeB := false, false
@@ -111,132 +151,6 @@ func evalMatMul(w *workspace, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
-func evalGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
-	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
-		return nil, fmt.Errorf("Gemm requires A and B inputs")
-	}
-	a, b := ins[0], ins[1]
-	if a.DType != Float32 || b.DType != Float32 {
-		return nil, fmt.Errorf("Gemm only supports float32 inputs")
-	}
-	alpha, err := attrFloat(st.attrs, "alpha", 1)
-	if err != nil {
-		return nil, err
-	}
-	beta, err := attrFloat(st.attrs, "beta", 1)
-	if err != nil {
-		return nil, err
-	}
-	transA, err := attrInt(st.attrs, "transA", 0)
-	if err != nil {
-		return nil, err
-	}
-	transB, err := attrInt(st.attrs, "transB", 0)
-	if err != nil {
-		return nil, err
-	}
-	if len(a.Shape) != 2 || len(b.Shape) != 2 {
-		return nil, fmt.Errorf("Gemm requires 2D A and B, got %v and %v", a.Shape, b.Shape)
-	}
-	M, K := a.Shape[0], a.Shape[1]
-	if transA != 0 {
-		M, K = a.Shape[1], a.Shape[0]
-	}
-	K2, N := b.Shape[0], b.Shape[1]
-	if transB != 0 {
-		K2, N = b.Shape[1], b.Shape[0]
-	}
-	if K != K2 {
-		return nil, fmt.Errorf("Gemm inner dimension mismatch: %d vs %d", K, K2)
-	}
-	outShape := w.allocInts(2)
-	outShape[0], outShape[1] = M, N
-	out, err := w.newTensor(Float32, outShape)
-	if err != nil {
-		return nil, err
-	}
-	var c *Tensor
-	if len(ins) > 2 && ins[2] != nil {
-		c = ins[2]
-		if c.DType != Float32 {
-			return nil, fmt.Errorf("Gemm C must be float32, got %s", c.DType)
-		}
-	}
-	var cStrides []int
-	if c != nil {
-		cStrides, err = w.broadcastStrides(c.Shape, outShape)
-		if err != nil {
-			return nil, fmt.Errorf("Gemm C shape %v cannot broadcast to [%d,%d]: %w", c.Shape, M, N, err)
-		}
-	}
-	if M == 0 || N == 0 || alpha == 0 && (c == nil || beta == 0) {
-		return out, nil
-	}
-	for m := 0; m < M; m++ {
-		for n := 0; n < N; n++ {
-			var sum float32
-			for k := 0; k < K; k++ {
-				var av, bv float32
-				if transA != 0 {
-					av = a.F32[k*M+m]
-				} else {
-					av = a.F32[m*K+k]
-				}
-				if transB != 0 {
-					bv = b.F32[n*K+k]
-				} else {
-					bv = b.F32[k*N+n]
-				}
-				sum += av * bv
-			}
-			y := alpha * sum
-			if c != nil && beta != 0 {
-				cOff := m*cStrides[0] + n*cStrides[1]
-				y += beta * c.F32[cOff]
-			}
-			out.F32[m*N+n] = y
-		}
-	}
-	return out, nil
-}
-
-func applyActScalar(op string, alpha, v float32) float32 {
-	switch op {
-	case "Relu":
-		if v < 0 {
-			return 0
-		}
-		return v
-	case "Sigmoid":
-		return sigmoid32(v)
-	case "Tanh":
-		return float32(math.Tanh(float64(v)))
-	case "LeakyRelu":
-		if v < 0 {
-			return alpha * v
-		}
-		return v
-	case "Erf":
-		return float32(math.Erf(float64(v)))
-	case "HardSwish":
-		t := v + 3
-		if t < 0 {
-			t = 0
-		} else if t > 6 {
-			t = 6
-		}
-		return v * t / 6
-	case "Swish":
-		return v * sigmoid32(v)
-	case "Mish":
-		return float32(float64(v) * math.Tanh(softplusF64(float64(v))))
-	case "Softplus":
-		return float32(softplusF64(float64(v)))
-	default:
-		return v
-	}
-}
-
 // evalFusedGemm evaluates Gemm with an optional folded BatchNormalization
 // affine transform and unary activation in a single pass.
 func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
@@ -247,22 +161,8 @@ func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if a.DType != Float32 || b.DType != Float32 {
 		return nil, fmt.Errorf("Gemm only supports float32 inputs")
 	}
-	alpha, err := attrFloat(st.attrs, "alpha", 1)
-	if err != nil {
-		return nil, err
-	}
-	beta, err := attrFloat(st.attrs, "beta", 1)
-	if err != nil {
-		return nil, err
-	}
-	transA, err := attrInt(st.attrs, "transA", 0)
-	if err != nil {
-		return nil, err
-	}
-	transB, err := attrInt(st.attrs, "transB", 0)
-	if err != nil {
-		return nil, err
-	}
+	alpha, beta := st.alpha, st.beta
+	transA, transB := st.transA, st.transB
 	if len(a.Shape) != 2 || len(b.Shape) != 2 {
 		return nil, fmt.Errorf("Gemm requires 2D A and B, got %v and %v", a.Shape, b.Shape)
 	}
@@ -279,7 +179,7 @@ func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	}
 	outShape := w.allocInts(2)
 	outShape[0], outShape[1] = M, N
-	out, err := w.newTensor(Float32, outShape)
+	out, err := w.newTensorUninit(Float32, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -290,11 +190,34 @@ func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 			return nil, fmt.Errorf("Gemm C must be float32, got %s", c.DType)
 		}
 	}
+	// Classify the bias layout up front; avoid per-element broadcast stride
+	// allocations for scalar / column-vector / same-shape biases.
+	var cScalar float32
+	var cVec []float32
 	var cStrides []int
+	cMode := 0 // 0 none, 1 scalar, 2 column vector, 3 same shape, 4 generic
 	if c != nil {
-		cStrides, err = w.broadcastStrides(c.Shape, outShape)
-		if err != nil {
-			return nil, fmt.Errorf("Gemm C shape %v cannot broadcast to [%d,%d]: %w", c.Shape, M, N, err)
+		switch {
+		case c.Numel() == 1:
+			cMode = 1
+			if len(c.F32) > 0 {
+				cScalar = c.F32[0]
+			}
+		case len(c.Shape) == 1 && c.Shape[0] == N:
+			cMode = 2
+			cVec = c.F32
+		case len(c.Shape) == 2 && c.Shape[0] == 1 && c.Shape[1] == N:
+			cMode = 2
+			cVec = c.F32
+		case len(c.Shape) == 2 && c.Shape[0] == M && c.Shape[1] == N:
+			cMode = 3
+			cVec = c.F32
+		default:
+			cStrides, err = w.broadcastStrides(c.Shape, outShape)
+			if err != nil {
+				return nil, fmt.Errorf("Gemm C shape %v cannot broadcast to [%d,%d]: %w", c.Shape, M, N, err)
+			}
+			cMode = 4
 		}
 	}
 	useBN := st.fusedBN
@@ -308,40 +231,162 @@ func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 		return out, nil
 	}
 	if alpha == 0 && (c == nil || beta == 0) && !useBN && st.fusedAct == "" {
+		clear(out.F32)
 		return out, nil
 	}
-	for m := 0; m < M; m++ {
-		for n := 0; n < N; n++ {
-			var sum float32
+	// Raw product. The usual layout (row-major A, row-major B) accumulates in
+	// k-major order over contiguous B rows, preserving the per-output k order.
+	// For transB=1 constant weights, a load-time transposed copy takes this
+	// same path.
+	bData := b.F32
+	useBT := false
+	if transA == 0 && transB != 0 && len(st.precompBT) == K*N {
+		bData = st.precompBT
+		useBT = true
+	}
+	if transA == 0 && (transB == 0 || useBT) {
+		for m := 0; m < M; m++ {
+			dst := out.F32[m*N : (m+1)*N]
+			clear(dst)
+			aRow := a.F32[m*K : (m+1)*K]
 			for k := 0; k < K; k++ {
-				var av, bv float32
-				if transA != 0 {
-					av = a.F32[k*M+m]
-				} else {
-					av = a.F32[m*K+k]
+				av := aRow[k]
+				bRow := bData[k*N : (k+1)*N]
+				n := 0
+				for ; n+4 <= N; n += 4 {
+					dst[n] += av * bRow[n]
+					dst[n+1] += av * bRow[n+1]
+					dst[n+2] += av * bRow[n+2]
+					dst[n+3] += av * bRow[n+3]
 				}
-				if transB != 0 {
-					bv = b.F32[n*K+k]
-				} else {
-					bv = b.F32[k*N+n]
+				for ; n < N; n++ {
+					dst[n] += av * bRow[n]
 				}
-				sum += av * bv
 			}
-			y := alpha * sum
-			if c != nil && beta != 0 {
-				cOff := m*cStrides[0] + n*cStrides[1]
-				y += beta * c.F32[cOff]
+		}
+	} else {
+		for m := 0; m < M; m++ {
+			for n := 0; n < N; n++ {
+				var sum float32
+				switch {
+				case transA == 0 && transB != 0:
+					aRow := a.F32[m*K : (m+1)*K]
+					bRow := b.F32[n*K : (n+1)*K]
+					for k := 0; k < K; k++ {
+						sum += aRow[k] * bRow[k]
+					}
+				case transA != 0 && transB == 0:
+					for k := 0; k < K; k++ {
+						sum += a.F32[k*M+m] * b.F32[k*N+n]
+					}
+				default:
+					for k := 0; k < K; k++ {
+						sum += a.F32[k*M+m] * b.F32[n*K+k]
+					}
+				}
+				out.F32[m*N+n] = sum
 			}
-			if useBN {
-				y = y*st.precompA[n] + st.precompB[n]
-			}
-			if st.fusedAct != "" {
-				y = applyActScalar(st.fusedAct, st.fusedActAlpha, y)
-			}
-			out.F32[m*N+n] = y
 		}
 	}
+	// Epilogue passes keep the original arithmetic order: alpha, bias, BN, act.
+	if alpha != 1 {
+		for i := range out.F32 {
+			out.F32[i] *= alpha
+		}
+	}
+	if c != nil && beta != 0 {
+		switch cMode {
+		case 1:
+			add := beta * cScalar
+			for i := range out.F32 {
+				out.F32[i] += add
+			}
+		case 2:
+			for m := 0; m < M; m++ {
+				row := out.F32[m*N : (m+1)*N]
+				for n := 0; n < N; n++ {
+					row[n] += beta * cVec[n]
+				}
+			}
+		case 3:
+			for i := range out.F32 {
+				out.F32[i] += beta * cVec[i]
+			}
+		default:
+			for m := 0; m < M; m++ {
+				row := out.F32[m*N : (m+1)*N]
+				for n := 0; n < N; n++ {
+					row[n] += beta * c.F32[m*cStrides[0]+n*cStrides[1]]
+				}
+			}
+		}
+	}
+	if useBN {
+		an, bn := st.precompA, st.precompB
+		for m := 0; m < M; m++ {
+			row := out.F32[m*N : (m+1)*N]
+			for n := 0; n < N; n++ {
+				row[n] = row[n]*an[n] + bn[n]
+			}
+		}
+	}
+	if st.fusedAct != "" {
+		applyActF32Slice(st.fusedAct, st.fusedActAlpha, out.F32)
+	}
 	return out, nil
+}
+
+// applyActF32Slice applies a unary activation over a slice, dispatching on the
+// activation once instead of per element.
+func applyActF32Slice(op string, alpha float32, vals []float32) {
+	switch op {
+	case "Relu":
+		for i, v := range vals {
+			if v < 0 {
+				vals[i] = 0
+			}
+		}
+	case "Sigmoid":
+		for i, v := range vals {
+			vals[i] = sigmoid32(v)
+		}
+	case "Tanh":
+		for i, v := range vals {
+			vals[i] = float32(math.Tanh(float64(v)))
+		}
+	case "LeakyRelu":
+		for i, v := range vals {
+			if v < 0 {
+				vals[i] = alpha * v
+			}
+		}
+	case "Erf":
+		for i, v := range vals {
+			vals[i] = float32(math.Erf(float64(v)))
+		}
+	case "HardSwish":
+		for i, v := range vals {
+			t := v + 3
+			if t < 0 {
+				t = 0
+			} else if t > 6 {
+				t = 6
+			}
+			vals[i] = v * t / 6
+		}
+	case "Swish":
+		for i, v := range vals {
+			vals[i] = v * sigmoid32(v)
+		}
+	case "Mish":
+		for i, v := range vals {
+			vals[i] = float32(float64(v) * math.Tanh(softplusF64(float64(v))))
+		}
+	case "Softplus":
+		for i, v := range vals {
+			vals[i] = float32(softplusF64(float64(v)))
+		}
+	}
 }
 
 func scalarTruthy(t *Tensor) (bool, error) {
@@ -390,14 +435,10 @@ func precomputeBatchNorm(steps []step, consts []*Tensor) {
 		if C <= 0 || bias.Numel() != C || mean.Numel() != C || variance.Numel() != C {
 			continue
 		}
-		mode, err := attrInt(st.attrs, "training_mode", 0)
-		if err != nil || mode != 0 {
+		if st.trainingMode != 0 {
 			continue
 		}
-		eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
-		if err != nil {
-			continue
-		}
+		eps := st.epsilon
 		a := make([]float32, C)
 		b := make([]float32, C)
 		for c := 0; c < C; c++ {
@@ -425,17 +466,10 @@ func evalBatchNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tenso
 	if len(x.Shape) < 2 {
 		return fmt.Errorf("BatchNormalization input rank must be >= 2, got %v", x.Shape)
 	}
-	mode, err := attrInt(st.attrs, "training_mode", 0)
-	if err != nil {
-		return err
+	if st.trainingMode != 0 {
+		return fmt.Errorf("BatchNormalization training_mode=%d is not supported (eval inference only)", st.trainingMode)
 	}
-	if mode != 0 {
-		return fmt.Errorf("BatchNormalization training_mode=%d is not supported (eval inference only)", mode)
-	}
-	eps, err := attrFloat(st.attrs, "epsilon", 1e-5)
-	if err != nil {
-		return err
-	}
+	eps := st.epsilon
 	C := x.Shape[1]
 	if scale.Numel() != C || bias.Numel() != C || mean.Numel() != C || variance.Numel() != C {
 		return fmt.Errorf("BatchNormalization parameter length mismatch for C=%d (scale=%d bias=%d mean=%d var=%d)",
@@ -504,7 +538,7 @@ func evalDropout(w *workspace, st *step, ins []*Tensor, outCount int) (*Tensor, 
 		}
 		training = v
 	}
-	if a, ok := st.attrs["training_mode"]; ok && a.HasI && a.I != 0 {
+	if st.trainingMode != 0 {
 		training = true
 	}
 	if training {

@@ -56,11 +56,7 @@ func evalGather(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(data.Shape) == 0 {
 		return nil, fmt.Errorf("Gather data must have rank >= 1")
 	}
-	axisRaw, err := attrInt(st.attrs, "axis", 0)
-	if err != nil {
-		return nil, err
-	}
-	axis, err := normalizeAxis(axisRaw, len(data.Shape))
+	axis, err := normalizeAxis(st.axis, len(data.Shape))
 	if err != nil {
 		return nil, err
 	}
@@ -138,13 +134,10 @@ func evalConcat(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if len(ins) == 0 {
 		return nil, fmt.Errorf("Concat requires at least one input")
 	}
-	if _, ok := st.attrs["axis"]; !ok {
+	if !st.axisSet {
 		return nil, fmt.Errorf("Concat requires axis attribute")
 	}
-	axisRaw, err := attrInt(st.attrs, "axis", 0)
-	if err != nil {
-		return nil, err
-	}
+	axisRaw := st.axis
 	first := ins[0]
 	if first == nil {
 		return nil, fmt.Errorf("Concat input 0 is nil")
@@ -227,10 +220,7 @@ func evalReshape(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowZero, err := attrInt(st.attrs, "allowzero", 0)
-	if err != nil {
-		return nil, err
-	}
+	allowZero := st.allowZero
 	target := w.allocInts(len(vals))
 	inferIdx := -1
 	prod := 1
@@ -385,6 +375,68 @@ func evalSlice(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 		return nil, fmt.Errorf("Slice parameter length mismatch: starts=%d axes=%d steps=%d", len(starts), len(axes), len(steps))
 	}
 	rank := len(data.Shape)
+	// Fast path: single-axis step-1 slice along the last dimension is a
+	// contiguous row copy (numeric feature slicing in DeepFM exports).
+	if len(starts) == 1 {
+		ax, err := normalizeAxis(axes[0], rank)
+		if err != nil {
+			return nil, err
+		}
+		step := steps[0]
+		if step <= 0 {
+			return nil, fmt.Errorf("Slice only supports positive steps, got %d", step)
+		}
+		if step > int64(math.MaxInt32) {
+			return nil, fmt.Errorf("Slice step %d too large", step)
+		}
+		if ax == rank-1 && step == 1 {
+			dim := data.Shape[rank-1]
+			start := normalizeSliceBound(starts[0], dim)
+			end := normalizeSliceBound(ends[0], dim)
+			if end < start {
+				end = start
+			}
+			width := end - start
+			outShape := w.allocInts(rank)
+			copy(outShape, data.Shape)
+			outShape[rank-1] = width
+			out, err := w.newTensorUninit(data.DType, outShape)
+			if err != nil {
+				return nil, err
+			}
+			if width == 0 {
+				return out, nil
+			}
+			outer := 1
+			for _, d := range data.Shape[:rank-1] {
+				outer *= d
+			}
+			if outer == 0 {
+				return out, nil
+			}
+			switch data.DType {
+			case Float32:
+				for o := 0; o < outer; o++ {
+					src := o*dim + start
+					dst := o * width
+					copy(out.F32[dst:dst+width], data.F32[src:src+width])
+				}
+			case Int32:
+				for o := 0; o < outer; o++ {
+					src := o*dim + start
+					dst := o * width
+					copy(out.I32[dst:dst+width], data.I32[src:src+width])
+				}
+			case Int64:
+				for o := 0; o < outer; o++ {
+					src := o*dim + start
+					dst := o * width
+					copy(out.I64[dst:dst+width], data.I64[src:src+width])
+				}
+			}
+			return out, nil
+		}
+	}
 	used := w.allocIntsZero(rank)
 	pStart := w.allocIntsZero(rank)
 	pEnd := w.allocInts(rank)
@@ -620,10 +672,7 @@ func evalFlatten(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 		return nil, fmt.Errorf("Flatten requires input")
 	}
 	x := ins[0]
-	axisRaw, err := attrInt(st.attrs, "axis", 1)
-	if err != nil {
-		return nil, err
-	}
+	axisRaw := st.axis
 	rank := len(x.Shape)
 	axis := int(axisRaw)
 	if axis < 0 {
@@ -757,14 +806,8 @@ func evalReduce(w *workspace, st *step, ins []*Tensor, mean bool) (*Tensor, erro
 	if err != nil {
 		return nil, err
 	}
-	keepdims, err := attrInt(st.attrs, "keepdims", 1)
-	if err != nil {
-		return nil, err
-	}
-	noopEmpty, err := attrInt(st.attrs, "noop_with_empty_axes", 0)
-	if err != nil {
-		return nil, err
-	}
+	keepdims := st.keepdims
+	noopEmpty := st.noopEmpty
 	if (!axesProvided || len(axesVals) == 0) && axesProvided && len(axesVals) == 0 && noopEmpty != 0 {
 		return w.view(x, x.Shape)
 	}
@@ -821,6 +864,88 @@ func evalReduce(w *workspace, st *step, ins []*Tensor, mean bool) (*Tensor, erro
 		}
 	}
 	outShape := outShapeBuf[:outN]
+	// Fast path for float32 reductions over a contiguous block of axes: the
+	// reduced dimension becomes an inner loop with no per-element coordinate
+	// update. This covers the common suffix/axis-0/axis-1 reductions used by
+	// factorization-machine and embedding-pooling graphs.
+	if x.DType == Float32 && rank > 0 && len(axes) > 0 {
+		minAx, maxAx := axes[0], axes[0]
+		for _, a := range axes[1:] {
+			if a < minAx {
+				minAx = a
+			}
+			if a > maxAx {
+				maxAx = a
+			}
+		}
+		contiguous := len(axes) == maxAx-minAx+1
+		for d := minAx; contiguous && d <= maxAx; d++ {
+			if reduced[d] == 0 {
+				contiguous = false
+			}
+		}
+		if contiguous {
+			outer, red, inner := 1, 1, 1
+			for d := 0; d < minAx; d++ {
+				outer *= x.Shape[d]
+			}
+			for d := minAx; d <= maxAx; d++ {
+				red *= x.Shape[d]
+			}
+			for d := maxAx + 1; d < rank; d++ {
+				inner *= x.Shape[d]
+			}
+			out, err := w.newTensorUninit(Float32, outShape)
+			if err != nil {
+				return nil, err
+			}
+			if outer == 0 || red == 0 || inner == 0 {
+				return out, nil
+			}
+			var inv float32
+			if mean {
+				inv = float32(1.0 / float64(red))
+			}
+			if inner == 1 {
+				for o := 0; o < outer; o++ {
+					base := o * red
+					var sum float32
+					for _, v := range x.F32[base : base+red] {
+						sum += v
+					}
+					if mean {
+						sum *= inv
+					}
+					out.F32[o] = sum
+				}
+				return out, nil
+			}
+			for o := 0; o < outer; o++ {
+				dst := out.F32[o*inner : (o+1)*inner]
+				srcBase := o * red * inner
+				copy(dst, x.F32[srcBase:srcBase+inner])
+				for r := 1; r < red; r++ {
+					src := x.F32[srcBase+r*inner : srcBase+(r+1)*inner]
+					j := 0
+					for ; j+4 <= inner; j += 4 {
+						dst[j] += src[j]
+						dst[j+1] += src[j+1]
+						dst[j+2] += src[j+2]
+						dst[j+3] += src[j+3]
+					}
+					for ; j < inner; j++ {
+						dst[j] += src[j]
+					}
+				}
+				if mean {
+					for j := range dst {
+						dst[j] *= inv
+					}
+				}
+			}
+			return out, nil
+		}
+	}
 	out, err := w.newTensor(x.DType, outShape)
 	if err != nil {
 		return nil, err

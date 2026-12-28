@@ -193,13 +193,7 @@ func (m *Model) evalStep(w *workspace, st *step, ins []*Tensor, outs []*Tensor) 
 		t, err := evalMatMul(w, ins)
 		return finishStep(outs, t, err)
 	case "Gemm":
-		var t *Tensor
-		var err error
-		if st.fusedBN || st.fusedAct != "" {
-			t, err = evalFusedGemm(w, st, ins)
-		} else {
-			t, err = evalGemm(w, st, ins)
-		}
+		t, err := evalFusedGemm(w, st, ins)
 		return finishStep(outs, t, err)
 	case "BatchNormalization":
 		return evalBatchNormalization(w, st, ins, outs)
@@ -209,11 +203,7 @@ func (m *Model) evalStep(w *workspace, st *step, ins []*Tensor, outs []*Tensor) 
 		}
 		alpha := float32(0.01)
 		if st.opType == "LeakyRelu" {
-			var err error
-			alpha, err = attrFloat(st.attrs, "alpha", 0.01)
-			if err != nil {
-				return err
-			}
+			alpha = st.alpha
 		}
 		t, err := evalUnaryFloat(w, st.opType, alpha, ins[0])
 		return finishStep(outs, t, err)
@@ -258,10 +248,7 @@ func (m *Model) evalStep(w *workspace, st *step, ins []*Tensor, outs []*Tensor) 
 		if len(ins) < 1 || ins[0] == nil {
 			return fmt.Errorf("Cast requires input")
 		}
-		toRaw, err := attrInt(st.attrs, "to", 0)
-		if err != nil {
-			return err
-		}
+		toRaw := st.castTo
 		var target DType
 		switch toRaw {
 		case onnxproto.DataTypeFloat, onnxproto.DataTypeDouble:
@@ -321,15 +308,63 @@ func (m *Model) OutputProducerOp() string {
 func (m *Model) runWithWorkspace(w *workspace, feeds []*Tensor) ([]*Tensor, error) {
 	vals := w.vals
 	insBuf := w.ins
-	for si := range m.steps {
-		st := &m.steps[si]
+	maxWork := m.maxWork
+	consts := m.consts
+	steps := m.steps
+	for si := range steps {
+		st := &steps[si]
 		ins := insBuf[:len(st.inputs)]
 		for j, ref := range st.inputs {
-			v, err := m.resolveRef(ref, feeds, vals)
-			if err != nil {
-				return nil, fmt.Errorf("node %q op_type=%q input %d: %w", st.name, st.opType, j, err)
+			var v *Tensor
+			switch ref.kind {
+			case refSlot:
+				if ref.idx >= 0 && ref.idx < len(vals) {
+					v = vals[ref.idx]
+					if v == nil {
+						return nil, fmt.Errorf("node %q op_type=%q input %d: value %q has not been computed", st.name, st.opType, j, ref.name)
+					}
+				} else {
+					return nil, fmt.Errorf("node %q op_type=%q input %d: internal error: slot ref %d out of range", st.name, st.opType, j, ref.idx)
+				}
+			case refConst:
+				if ref.idx >= 0 && ref.idx < len(consts) {
+					v = consts[ref.idx]
+				} else {
+					return nil, fmt.Errorf("node %q op_type=%q input %d: internal error: constant ref %d out of range", st.name, st.opType, j, ref.idx)
+				}
+			case refInput:
+				if ref.idx >= 0 && ref.idx < len(feeds) {
+					v = feeds[ref.idx]
+				} else {
+					return nil, fmt.Errorf("node %q op_type=%q input %d: internal error: input ref %d out of range", st.name, st.opType, j, ref.idx)
+				}
+			case refNone:
+				v = nil
+			default:
+				return nil, fmt.Errorf("node %q op_type=%q input %d: internal error: invalid input ref kind %d", st.name, st.opType, j, ref.kind)
 			}
 			ins[j] = v
+		}
+		if len(st.outputs) == 1 {
+			if cap(w.stepOuts) < 1 {
+				w.stepOuts = make([]*Tensor, 1)
+			}
+			outs := w.stepOuts[:1]
+			if err := m.evalStep(w, st, ins, outs); err != nil {
+				return nil, fmt.Errorf("node %q op_type=%q: %w", st.name, st.opType, err)
+			}
+			t := outs[0]
+			if t == nil {
+				return nil, fmt.Errorf("node %q op_type=%q produced nil output 0", st.name, st.opType)
+			}
+			if maxWork > 0 {
+				bytes := int64(t.Numel()) * int64(dtypeSize(t.DType))
+				if bytes > maxWork {
+					return nil, fmt.Errorf("workspace limit exceeded: tensor %q requires %d bytes, MaxWorkspaceBytes=%d", st.outputNames[0], bytes, maxWork)
+				}
+			}
+			vals[st.outputs[0]] = t
+			continue
 		}
 		nOut := len(st.outputs)
 		if cap(w.stepOuts) < nOut {
@@ -347,10 +382,10 @@ func (m *Model) runWithWorkspace(w *workspace, feeds []*Tensor) ([]*Tensor, erro
 			if t == nil {
 				return nil, fmt.Errorf("node %q op_type=%q produced nil output %d", st.name, st.opType, j)
 			}
-			if m.maxWork > 0 {
+			if maxWork > 0 {
 				bytes := int64(t.Numel()) * int64(dtypeSize(t.DType))
-				if bytes > m.maxWork {
-					return nil, fmt.Errorf("workspace limit exceeded: tensor %q requires %d bytes, MaxWorkspaceBytes=%d", st.outputNames[j], bytes, m.maxWork)
+				if bytes > maxWork {
+					return nil, fmt.Errorf("workspace limit exceeded: tensor %q requires %d bytes, MaxWorkspaceBytes=%d", st.outputNames[j], bytes, maxWork)
 				}
 			}
 			vals[slot] = t
@@ -508,6 +543,89 @@ func (m *Model) parallelWorkers(feeds []*Tensor, requested int) int {
 	return workers
 }
 
+type parallelResult struct {
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	firstErr error
+	outShape []int
+}
+
+type parallelChunk struct {
+	m         *Model
+	feeds     []*Tensor
+	out       []float32
+	batch     int
+	rowWidth  int
+	start     int
+	rows      int
+	wantShape bool
+	res       *parallelResult
+}
+
+type parallelCall struct {
+	m         *Model
+	feeds     []*Tensor
+	out       []float32
+	batch     int
+	rowWidth  int
+	wantShape bool
+	res       parallelResult
+	tasks     []parallelChunk
+}
+
+var parallelCallPool = sync.Pool{
+	New: func() any { return &parallelCall{} },
+}
+
+func (c *parallelChunk) setErr(err error) {
+	c.res.mu.Lock()
+	if c.res.firstErr == nil {
+		c.res.firstErr = err
+	}
+	c.res.mu.Unlock()
+}
+
+func (c *parallelChunk) setShape(shape []int, batch int) {
+	c.res.mu.Lock()
+	if c.res.outShape == nil {
+		sh := cloneIntSlice(shape)
+		if len(sh) > 0 {
+			sh[0] = batch
+		}
+		c.res.outShape = sh
+	}
+	c.res.mu.Unlock()
+}
+
+func runParallelChunk(c *parallelChunk) {
+	defer c.res.wg.Done()
+	ws := getWorkspace(c.m)
+	defer putWorkspace(ws)
+	subFeeds := ws.sliceFeeds(c.feeds, c.start, c.rows, c.batch)
+	outs, err := c.m.runWithWorkspace(ws, subFeeds)
+	if err != nil {
+		c.setErr(err)
+		return
+	}
+	if len(outs) != 1 {
+		c.setErr(fmt.Errorf("model has %d outputs; Predict requires exactly 1 output", len(outs)))
+		return
+	}
+	res := outs[0]
+	if res.DType != Float32 {
+		c.setErr(fmt.Errorf("model output must be float32, got %s", res.DType))
+		return
+	}
+	if res.Numel() != c.rows*c.rowWidth {
+		c.setErr(fmt.Errorf("parallel chunk produced %d output values, want %d", res.Numel(), c.rows*c.rowWidth))
+		return
+	}
+	copy(c.out[c.start*c.rowWidth:(c.start+c.rows)*c.rowWidth], res.F32)
+	if c.wantShape {
+		c.setShape(res.Shape, c.batch)
+	}
+}
+
 func (m *Model) predictParallel(feeds []*Tensor, out []float32, workers, rowWidth int, wantShape bool) ([]int, error) {
 	batch := 0
 	for i := range feeds {
@@ -522,14 +640,21 @@ func (m *Model) predictParallel(feeds []*Tensor, out []float32, workers, rowWidt
 		return nil, fmt.Errorf("output slice too short: need %d, got %d", need, len(out))
 	}
 	chunkRows := (batch + workers - 1) / workers
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-	var shapeOnce sync.Once
-	var outShape []int
-	setErr := func(err error) {
-		errOnce.Do(func() { firstErr = err })
+	pc := parallelCallPool.Get().(*parallelCall)
+	pc.m = m
+	pc.feeds = feeds
+	pc.out = out
+	pc.batch = batch
+	pc.rowWidth = rowWidth
+	pc.wantShape = wantShape
+	pc.res.firstErr = nil
+	pc.res.outShape = nil
+	if cap(pc.tasks) < workers {
+		pc.tasks = make([]parallelChunk, workers)
+	} else {
+		pc.tasks = pc.tasks[:workers]
 	}
+	launched := 0
 	for w := 0; w < workers; w++ {
 		start := w * chunkRows
 		if start >= batch {
@@ -539,49 +664,38 @@ func (m *Model) predictParallel(feeds []*Tensor, out []float32, workers, rowWidt
 		if end > batch {
 			end = batch
 		}
-		rows := end - start
-		wg.Add(1)
-		go func(start, rows int) {
-			defer wg.Done()
-			ws := getWorkspace(m)
-			defer putWorkspace(ws)
-			subFeeds := ws.sliceFeeds(feeds, start, rows, batch)
-			outs, err := m.runWithWorkspace(ws, subFeeds)
-			if err != nil {
-				setErr(err)
-				return
-			}
-			if len(outs) != 1 {
-				setErr(fmt.Errorf("model has %d outputs; Predict requires exactly 1 output", len(outs)))
-				return
-			}
-			res := outs[0]
-			if res.DType != Float32 {
-				setErr(fmt.Errorf("model output must be float32, got %s", res.DType))
-				return
-			}
-			if res.Numel() != rows*rowWidth {
-				setErr(fmt.Errorf("parallel chunk produced %d output values, want %d", res.Numel(), rows*rowWidth))
-				return
-			}
-			copy(out[start*rowWidth:(start+rows)*rowWidth], res.F32)
-			if wantShape {
-				shapeOnce.Do(func() {
-					sh := cloneIntSlice(res.Shape)
-					if len(sh) > 0 {
-						sh[0] = batch
-					}
-					outShape = sh
-				})
-			}
-		}(start, rows)
+		t := &pc.tasks[launched]
+		t.m = m
+		t.feeds = feeds
+		t.out = out
+		t.batch = batch
+		t.rowWidth = rowWidth
+		t.start = start
+		t.rows = end - start
+		t.wantShape = wantShape
+		t.res = &pc.res
+		launched++
+		pc.res.wg.Add(1)
+		go runParallelChunk(t)
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	pc.res.wg.Wait()
+	err := pc.res.firstErr
+	shape := pc.res.outShape
+	for i := range pc.tasks {
+		pc.tasks[i].m = nil
+		pc.tasks[i].feeds = nil
+		pc.tasks[i].out = nil
+		pc.tasks[i].res = nil
+	}
+	pc.m = nil
+	pc.feeds = nil
+	pc.out = nil
+	parallelCallPool.Put(pc)
+	if err != nil {
+		return nil, err
 	}
 	if wantShape {
-		return outShape, nil
+		return shape, nil
 	}
 	return nil, nil
 }

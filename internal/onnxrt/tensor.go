@@ -37,6 +37,15 @@ type Tensor struct {
 	F32   []float32
 	I32   []int32
 	I64   []int64
+
+	// Inline shape storage reused when a workspace tensor header is reused,
+	// avoiding arena allocation for the common ranks (<= 4).
+	shapeSmall [4]int
+	shapeAlloc []int
+
+	// Cached element count for workspace-produced tensors.
+	cachedNumel int
+	numelValid  bool
 }
 
 func shapeNumel(shape []int) int {
@@ -56,7 +65,12 @@ func shapeNumel(shape []int) int {
 	return n
 }
 
-func (t *Tensor) Numel() int { return shapeNumel(t.Shape) }
+func (t *Tensor) Numel() int {
+	if t.numelValid {
+		return t.cachedNumel
+	}
+	return shapeNumel(t.Shape)
+}
 
 func (t *Tensor) Clone() *Tensor {
 	if t == nil {

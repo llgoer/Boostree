@@ -107,6 +107,210 @@ func advanceBroadcast(coords, shape, stA, stB []int, offA, offB int) (int, int) 
 	return offA, offB
 }
 
+func binaryFloatKind(op string) uint8 {
+	switch op {
+	case "Add":
+		return 1
+	case "Sub":
+		return 2
+	case "Mul":
+		return 3
+	case "Div":
+		return 4
+	case "Pow":
+		return 5
+	default:
+		return 0
+	}
+}
+
+// evalBinaryFloat32Fast handles the shapes that dominate inference graphs:
+// scalar broadcast, same-shape elementwise, and rank-2 data with a trailing
+// row vector broadcast. It returns false to fall back to the generic path.
+func evalBinaryFloat32Fast(op string, out, a, b []float32, shapeA, shapeB []int, n int) bool {
+	kind := binaryFloatKind(op)
+	if kind == 0 {
+		return false
+	}
+	na, nb := len(a), len(b)
+	if na == 1 && nb == 1 {
+		av, bv := a[0], b[0]
+		switch kind {
+		case 1:
+			out[0] = av + bv
+		case 2:
+			out[0] = av - bv
+		case 3:
+			out[0] = av * bv
+		case 4:
+			out[0] = av / bv
+		case 5:
+			out[0] = float32(math.Pow(float64(av), float64(bv)))
+		}
+		return true
+	}
+	if na == 1 {
+		av := a[0]
+		switch kind {
+		case 1:
+			for i := 0; i < n; i++ {
+				out[i] = av + b[i]
+			}
+		case 2:
+			for i := 0; i < n; i++ {
+				out[i] = av - b[i]
+			}
+		case 3:
+			for i := 0; i < n; i++ {
+				out[i] = av * b[i]
+			}
+		case 4:
+			for i := 0; i < n; i++ {
+				out[i] = av / b[i]
+			}
+		case 5:
+			for i := 0; i < n; i++ {
+				out[i] = float32(math.Pow(float64(av), float64(b[i])))
+			}
+		}
+		return true
+	}
+	if nb == 1 {
+		bv := b[0]
+		switch kind {
+		case 1:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] + bv
+			}
+		case 2:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] - bv
+			}
+		case 3:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] * bv
+			}
+		case 4:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] / bv
+			}
+		case 5:
+			switch bv {
+			case 2:
+				// x*x in float32 matches float64 Pow(x, 2) after rounding.
+				for i := 0; i < n; i++ {
+					out[i] = a[i] * a[i]
+				}
+			case 1:
+				copy(out[:n], a[:n])
+			case 0:
+				for i := 0; i < n; i++ {
+					out[i] = 1
+				}
+			default:
+				for i := 0; i < n; i++ {
+					out[i] = float32(math.Pow(float64(a[i]), float64(bv)))
+				}
+			}
+		}
+		return true
+	}
+	if na == n && nb == n && shapesEqual(shapeA, shapeB) {
+		switch kind {
+		case 1:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] + b[i]
+			}
+		case 2:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] - b[i]
+			}
+		case 3:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] * b[i]
+			}
+		case 4:
+			for i := 0; i < n; i++ {
+				out[i] = a[i] / b[i]
+			}
+		case 5:
+			for i := 0; i < n; i++ {
+				out[i] = float32(math.Pow(float64(a[i]), float64(b[i])))
+			}
+		}
+		return true
+	}
+	// Rank-2 data with a width vector broadcast ([N,W] op [W] or [1,W]).
+	rowVec := func(shape []int, width int) bool {
+		if len(shape) == 1 {
+			return shape[0] == width
+		}
+		if len(shape) == 2 {
+			return shape[0] == 1 && shape[1] == width
+		}
+		return false
+	}
+	if len(shapeA) == 2 && rowVec(shapeB, shapeA[1]) && n == shapeA[0]*shapeA[1] {
+		rows, cols := shapeA[0], shapeA[1]
+		for r := 0; r < rows; r++ {
+			base := r * cols
+			switch kind {
+			case 1:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[base+j] + b[j]
+				}
+			case 2:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[base+j] - b[j]
+				}
+			case 3:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[base+j] * b[j]
+				}
+			case 4:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[base+j] / b[j]
+				}
+			case 5:
+				for j := 0; j < cols; j++ {
+					out[base+j] = float32(math.Pow(float64(a[base+j]), float64(b[j])))
+				}
+			}
+		}
+		return true
+	}
+	if len(shapeB) == 2 && rowVec(shapeA, shapeB[1]) && n == shapeB[0]*shapeB[1] {
+		rows, cols := shapeB[0], shapeB[1]
+		for r := 0; r < rows; r++ {
+			base := r * cols
+			switch kind {
+			case 1:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[j] + b[base+j]
+				}
+			case 2:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[j] - b[base+j]
+				}
+			case 3:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[j] * b[base+j]
+				}
+			case 4:
+				for j := 0; j < cols; j++ {
+					out[base+j] = a[j] / b[base+j]
+				}
+			case 5:
+				for j := 0; j < cols; j++ {
+					out[base+j] = float32(math.Pow(float64(a[j]), float64(b[base+j])))
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func applyBinaryFloat(op string, a, b float32) float32 {
 	switch op {
 	case "Add":
@@ -153,6 +357,11 @@ func evalBinaryElementwise(w *workspace, op string, a, b *Tensor) (*Tensor, erro
 	n := out.Numel()
 	if n == 0 {
 		return out, nil
+	}
+	if a.DType == Float32 {
+		if evalBinaryFloat32Fast(op, out.F32, a.F32, b.F32, a.Shape, b.Shape, n) {
+			return out, nil
+		}
 	}
 	sameShape := shapesEqual(a.Shape, b.Shape)
 	if sameShape && a.Numel() == n && b.Numel() == n {
@@ -328,19 +537,15 @@ func evalClip(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	minSet, maxSet := minT != nil, maxT != nil
 	var minF, maxF float64
 	var minI, maxI int64
-	if minT == nil {
-		if a, ok := st.attrs["min"]; ok && a.HasF {
-			minSet = true
-			minF = float64(a.F)
-			minI = int64(math.Trunc(minF))
-		}
+	if minT == nil && st.clipMinSet {
+		minSet = true
+		minF = float64(st.clipMin)
+		minI = int64(math.Trunc(minF))
 	}
-	if maxT == nil {
-		if a, ok := st.attrs["max"]; ok && a.HasF {
-			maxSet = true
-			maxF = float64(a.F)
-			maxI = int64(math.Trunc(maxF))
-		}
+	if maxT == nil && st.clipMaxSet {
+		maxSet = true
+		maxF = float64(st.clipMax)
+		maxI = int64(math.Trunc(maxF))
 	}
 	var err error
 	if minT != nil {
