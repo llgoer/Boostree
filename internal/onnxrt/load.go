@@ -61,20 +61,27 @@ type step struct {
 	// when all parameters are constant initializers.
 	precompA []float32
 	precompB []float32
+	// Fused Gemm pipeline metadata (see plan.go).
+	fusedBN       bool
+	fusedAct      string
+	fusedActAlpha float32
 }
 
 // Model is a compiled, immutable ONNX subset model.
 type Model struct {
-	Producer     string
-	Opset        int64
-	NodeCount    int
-	inputs       []ValueInfo
-	outputs      []ValueInfo
-	inputKinds   []InputKind
-	consts       []*Tensor
-	steps        []step
-	numSlots     int
-	maxInputs    int
+	Producer   string
+	Opset      int64
+	NodeCount  int
+	inputs     []ValueInfo
+	outputs    []ValueInfo
+	inputKinds []InputKind
+	consts     []*Tensor
+	steps      []step
+	numSlots   int
+	maxInputs  int
+	// parallelSafe reports whether row-parallel chunking preserves per-row
+	// results (no batch-axis mixing or batch-size-dependent numerics).
+	parallelSafe bool
 	slotProducer []int
 	outputRefs   []inputRef
 	maxWork      int64
@@ -318,15 +325,9 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 		orderedSteps[i] = steps[idx]
 	}
 	steps = orderedSteps
-	if err := validateModelStatic(steps, inputs, consts, nextSlot); err != nil {
+	metas, err := validateModelStatic(steps, inputs, consts, nextSlot)
+	if err != nil {
 		return nil, err
-	}
-	precomputeBatchNorm(steps, consts)
-	maxInputs := 0
-	for i := range steps {
-		if len(steps[i].inputs) > maxInputs {
-			maxInputs = len(steps[i].inputs)
-		}
 	}
 
 	// Resolve graph outputs.
@@ -338,6 +339,21 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 		}
 		outputRefs[i] = ref
 	}
+
+	// Compile-time simplification: drop Identity aliases (which also exposes
+	// constant initializers to BatchNormalization folding), fold constant BN
+	// parameters, then fuse Gemm -> BN -> activation chains.
+	steps, outputRefs = foldIdentityAliases(steps, outputRefs, nextSlot)
+	precomputeBatchNorm(steps, consts)
+	steps = fuseGemmChains(steps, outputRefs, nextSlot)
+	slotProducer = rebuildSlotProducer(steps, nextSlot)
+	maxInputs := 0
+	for i := range steps {
+		if len(steps[i].inputs) > maxInputs {
+			maxInputs = len(steps[i].inputs)
+		}
+	}
+	parallelSafe := analyzeParallelSafe(steps, outputRefs, metas, inputs, consts, nextSlot)
 
 	// Infer input kinds (SparseField for index inputs, DenseFloat otherwise).
 	inputKinds := classifyInputKinds(inputs, pm.Graph.Nodes, constMap)
@@ -352,6 +368,7 @@ func LoadBytes(data []byte, opts LoadOptions) (*Model, error) {
 		steps:        steps,
 		numSlots:     nextSlot,
 		maxInputs:    maxInputs,
+		parallelSafe: parallelSafe,
 		slotProducer: slotProducer,
 		outputRefs:   outputRefs,
 		maxWork:      maxWork,

@@ -69,7 +69,7 @@ func evalMatMul(w *workspace, ins []*Tensor) (*Tensor, error) {
 		outShapeBuf[outN] = N
 		outN++
 	}
-	out, err := w.newTensor(Float32, outShapeBuf[:outN])
+	out, err := w.newTensorUninit(Float32, outShapeBuf[:outN])
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +200,150 @@ func evalGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	return out, nil
 }
 
+func applyActScalar(op string, alpha, v float32) float32 {
+	switch op {
+	case "Relu":
+		if v < 0 {
+			return 0
+		}
+		return v
+	case "Sigmoid":
+		return sigmoid32(v)
+	case "Tanh":
+		return float32(math.Tanh(float64(v)))
+	case "LeakyRelu":
+		if v < 0 {
+			return alpha * v
+		}
+		return v
+	case "Erf":
+		return float32(math.Erf(float64(v)))
+	case "HardSwish":
+		t := v + 3
+		if t < 0 {
+			t = 0
+		} else if t > 6 {
+			t = 6
+		}
+		return v * t / 6
+	case "Swish":
+		return v * sigmoid32(v)
+	case "Mish":
+		return float32(float64(v) * math.Tanh(softplusF64(float64(v))))
+	case "Softplus":
+		return float32(softplusF64(float64(v)))
+	default:
+		return v
+	}
+}
+
+// evalFusedGemm evaluates Gemm with an optional folded BatchNormalization
+// affine transform and unary activation in a single pass.
+func evalFusedGemm(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
+	if len(ins) < 2 || ins[0] == nil || ins[1] == nil {
+		return nil, fmt.Errorf("Gemm requires A and B inputs")
+	}
+	a, b := ins[0], ins[1]
+	if a.DType != Float32 || b.DType != Float32 {
+		return nil, fmt.Errorf("Gemm only supports float32 inputs")
+	}
+	alpha, err := attrFloat(st.attrs, "alpha", 1)
+	if err != nil {
+		return nil, err
+	}
+	beta, err := attrFloat(st.attrs, "beta", 1)
+	if err != nil {
+		return nil, err
+	}
+	transA, err := attrInt(st.attrs, "transA", 0)
+	if err != nil {
+		return nil, err
+	}
+	transB, err := attrInt(st.attrs, "transB", 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.Shape) != 2 || len(b.Shape) != 2 {
+		return nil, fmt.Errorf("Gemm requires 2D A and B, got %v and %v", a.Shape, b.Shape)
+	}
+	M, K := a.Shape[0], a.Shape[1]
+	if transA != 0 {
+		M, K = a.Shape[1], a.Shape[0]
+	}
+	K2, N := b.Shape[0], b.Shape[1]
+	if transB != 0 {
+		K2, N = b.Shape[1], b.Shape[0]
+	}
+	if K != K2 {
+		return nil, fmt.Errorf("Gemm inner dimension mismatch: %d vs %d", K, K2)
+	}
+	outShape := w.allocInts(2)
+	outShape[0], outShape[1] = M, N
+	out, err := w.newTensor(Float32, outShape)
+	if err != nil {
+		return nil, err
+	}
+	var c *Tensor
+	if len(ins) > 2 && ins[2] != nil {
+		c = ins[2]
+		if c.DType != Float32 {
+			return nil, fmt.Errorf("Gemm C must be float32, got %s", c.DType)
+		}
+	}
+	var cStrides []int
+	if c != nil {
+		cStrides, err = w.broadcastStrides(c.Shape, outShape)
+		if err != nil {
+			return nil, fmt.Errorf("Gemm C shape %v cannot broadcast to [%d,%d]: %w", c.Shape, M, N, err)
+		}
+	}
+	useBN := st.fusedBN
+	if useBN {
+		if len(st.precompA) != N || len(st.precompB) != N {
+			return nil, fmt.Errorf("fused BatchNormalization parameter length %d/%d does not match Gemm output width %d",
+				len(st.precompA), len(st.precompB), N)
+		}
+	}
+	if M == 0 || N == 0 {
+		return out, nil
+	}
+	if alpha == 0 && (c == nil || beta == 0) && !useBN && st.fusedAct == "" {
+		return out, nil
+	}
+	for m := 0; m < M; m++ {
+		for n := 0; n < N; n++ {
+			var sum float32
+			for k := 0; k < K; k++ {
+				var av, bv float32
+				if transA != 0 {
+					av = a.F32[k*M+m]
+				} else {
+					av = a.F32[m*K+k]
+				}
+				if transB != 0 {
+					bv = b.F32[n*K+k]
+				} else {
+					bv = b.F32[k*N+n]
+				}
+				sum += av * bv
+			}
+			y := alpha * sum
+			if c != nil && beta != 0 {
+				cOff := m*cStrides[0] + n*cStrides[1]
+				y += beta * c.F32[cOff]
+			}
+			if useBN {
+				y = y*st.precompA[n] + st.precompB[n]
+			}
+			if st.fusedAct != "" {
+				y = applyActScalar(st.fusedAct, st.fusedActAlpha, y)
+			}
+			out.F32[m*N+n] = y
+		}
+	}
+	return out, nil
+}
+
 func scalarTruthy(t *Tensor) (bool, error) {
 	if t == nil {
 		return false, nil
@@ -297,7 +441,7 @@ func evalBatchNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tenso
 		return fmt.Errorf("BatchNormalization parameter length mismatch for C=%d (scale=%d bias=%d mean=%d var=%d)",
 			C, scale.Numel(), bias.Numel(), mean.Numel(), variance.Numel())
 	}
-	out, err := w.newTensor(Float32, x.Shape)
+	out, err := w.newTensorUninit(Float32, x.Shape)
 	if err != nil {
 		return err
 	}

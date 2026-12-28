@@ -32,6 +32,11 @@ type workspace struct {
 
 	i32  []int32
 	nI32 int
+
+	// Row-sliced feeds for parallel batch execution (reused per workspace).
+	subFeeds   []*Tensor
+	subTensors []Tensor
+	subShapes  []int
 }
 
 const (
@@ -154,6 +159,35 @@ func (w *workspace) newTensor(dtype DType, shape []int) (*Tensor, error) {
 	return t, nil
 }
 
+// newTensorUninit allocates a tensor backed by the workspace arenas without
+// clearing its data. Callers must write every element before returning it.
+func (w *workspace) newTensorUninit(dtype DType, shape []int) (*Tensor, error) {
+	if shapeNumel(shape) < 0 {
+		return nil, fmt.Errorf("invalid tensor shape %v", shape)
+	}
+	t := w.nextTensor()
+	t.DType = dtype
+	t.Shape = w.cloneInts(shape)
+	n := t.Numel()
+	switch dtype {
+	case Float32:
+		if n > 0 {
+			t.F32 = w.allocF32Raw(n)
+		}
+	case Int32:
+		if n > 0 {
+			t.I32 = w.allocI32(n)
+		}
+	case Int64:
+		if n > 0 {
+			t.I64 = w.allocI64(n)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported tensor dtype %d", dtype)
+	}
+	return t, nil
+}
+
 // view creates a shape view sharing the input data. Identical shapes reuse x.
 func (w *workspace) view(x *Tensor, shape []int) (*Tensor, error) {
 	if shapeNumel(shape) != x.Numel() {
@@ -172,7 +206,7 @@ func (w *workspace) view(x *Tensor, shape []int) (*Tensor, error) {
 }
 
 func (w *workspace) cloneTensor(x *Tensor) (*Tensor, error) {
-	out, err := w.newTensor(x.DType, x.Shape)
+	out, err := w.newTensorUninit(x.DType, x.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +219,67 @@ func (w *workspace) cloneTensor(x *Tensor) (*Tensor, error) {
 		copy(out.I64, x.I64)
 	}
 	return out, nil
+}
+
+// sliceFeeds builds row-sliced graph inputs for a parallel chunk without
+// allocating once the workspace scratch has grown.
+func (w *workspace) sliceFeeds(feeds []*Tensor, start, rows, batch int) []*Tensor {
+	n := len(feeds)
+	if cap(w.subFeeds) < n {
+		w.subFeeds = make([]*Tensor, n)
+	} else {
+		w.subFeeds = w.subFeeds[:n]
+	}
+	if cap(w.subTensors) < n {
+		w.subTensors = make([]Tensor, n)
+	} else {
+		w.subTensors = w.subTensors[:n]
+	}
+	need := 0
+	for _, f := range feeds {
+		if f != nil && len(f.Shape) > 0 && f.Shape[0] == batch {
+			need += len(f.Shape)
+		}
+	}
+	if cap(w.subShapes) < need {
+		w.subShapes = make([]int, need)
+	} else {
+		w.subShapes = w.subShapes[:need]
+	}
+	shapeOff := 0
+	for i, f := range feeds {
+		if f == nil || len(f.Shape) == 0 || f.Shape[0] != batch {
+			w.subFeeds[i] = f
+			w.subTensors[i] = Tensor{}
+			continue
+		}
+		rowSize := 0
+		if numel := f.Numel(); numel > 0 {
+			rowSize = numel / batch
+		}
+		sh := w.subShapes[shapeOff : shapeOff+len(f.Shape)]
+		shapeOff += len(f.Shape)
+		copy(sh, f.Shape)
+		sh[0] = rows
+		t := &w.subTensors[i]
+		t.DType = f.DType
+		t.Shape = sh
+		t.F32 = nil
+		t.I32 = nil
+		t.I64 = nil
+		off := start * rowSize
+		end := off + rows*rowSize
+		switch f.DType {
+		case Float32:
+			t.F32 = f.F32[off:end]
+		case Int32:
+			t.I32 = f.I32[off:end]
+		case Int64:
+			t.I64 = f.I64[off:end]
+		}
+		w.subFeeds[i] = t
+	}
+	return w.subFeeds
 }
 
 func (w *workspace) cloneInts(s []int) []int {

@@ -60,7 +60,8 @@ Boostree 是一个用于梯度提升决策树（GBDT）的高性能纯 Go 推理
   - 纯 Go 解析 protobuf，不依赖 ONNX Runtime
 - DeepFM ONNX 神经图推理（`deepfm` 包）：
   - 纯 Go ONNX 子集执行器（无 cgo / ONNX Runtime）：`Gather`/`GatherElements`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`/`Expand`/`Tile`、`Split`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`/`Min`/`Max`、`Clip`、`ReduceSum`/`ReduceMean`、`Softmax`/`LogSoftmax`、`MatMul`、`Gemm`、`BatchNormalization`（推理态）、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`/`Gelu`/`Erf`/`HardSwish`/`Swish`/`Mish`/`Softplus`、`Dropout`（推理态）、`LayerNormalization`、`Identity`/`Cast`/`Constant`
-  - Workspace arena 与张量/临时缓冲池化，并在加载期折叠 `BatchNormalization` 的 scale/offset：预热后 `PredictOne`/`Predict` 零分配（DeepFM fixture 上 0 B/op、0 allocs/op），单行推理延迟约为旧逐算子分配路径的一半
+  - Workspace arena 与张量/临时缓冲池化，加载期折叠 `BatchNormalization`、消除 `Identity` 别名并融合 `Gemm → BatchNormalization → 激活` 链；预热后 `PredictOne`/`Predict` 零分配（DeepFM fixture 上 0 B/op、0 allocs/op），单行推理延迟约为旧逐算子分配路径的一半
+  - 批量 `Predict` 支持按行并行（`PredictOptions.Workers`；`0` 自动，仅在动态 batch 且行间无耦合的计算图上启用，batch≥32 时分块并行；`PredictOne` 与固定 batch 模型始终串行，含 batch 轴归约的图自动回退串行）
   - 支持两输入（`x_cat` int64 + `x_num` float32）与单输入（`input_features` float32）DeepFM 导出、动态 batch、模型内数值标准化/PCA、先验 logit 偏移
   - 显式输入/输出契约：`InputSpec` / `OutputSpec` / `ValidateFeatureLayout`，`PlattParams` / `ValidatePlatt` 与 `OutputSpec.CalibrateInPlace`（logit 模型先 sigmoid 再 Platt，各自最多执行一次）
   - opset 17 导出模型与 ONNX Runtime 数值对齐（容差 `1e-4`）；提供可选 `ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper
@@ -319,7 +320,7 @@ func main() {
 }
 ```
 
-单输入导出（`input_features` float32 `[batch, fields+numerics]`）只需传入一个 `Float32Tensor`。`Predict` 用于批量推理（支持 `PredictOptions.Workers`），`PredictOne` 为单行入口。未知类别值以 `-1` 传入并在模型内 clamp；模型内数值标准化/PCA 与先验 logit 偏移与训练/导出脚本（`testscripts/deepfm_train_export.py`）一致。
+单输入导出（`input_features` float32 `[batch, fields+numerics]`）只需传入一个 `Float32Tensor`。`Predict` 用于批量推理（动态 batch 且图内无跨行依赖时可设 `PredictOptions.Workers` 按行并行，`0` 为自动策略），`PredictOne` 为单行零分配入口且始终串行。未知类别值以 `-1` 传入并在模型内 clamp；模型内数值标准化/PCA 与先验 logit 偏移与训练/导出脚本（`testscripts/deepfm_train_export.py`）一致。
 
 模型契约：`model.InputSpec()` 返回输入布局（`two_input` / `single_input`）、输入名与静态宽度；`model.ValidateFeatureLayout(fields, numerics)` 在线上特征配置与模型不匹配时尽早报错（单输入模型需满足 `fields+numerics` 等于展平宽度）。`model.OutputSpec()` 会根据图输出生产者识别 `probability`（输出由 `Sigmoid` 产生，可穿透 `Identity`/`Cast`/`Reshape`/`Squeeze`/`Unsqueeze`/`Flatten`/`Dropout`）或 `logit`；`OutputSpec.CalibrateInPlace` 只执行一次概率化与可选 `PlattParams` 校准（`ValidatePlatt` 校验参数有限性）。
 

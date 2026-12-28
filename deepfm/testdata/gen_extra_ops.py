@@ -176,6 +176,18 @@ def main():
         outs = [vals]
     write_case(cases, "swish", p, {"x_num": ys}, outs)
 
+    # 7) Batch-axis reduction must disable row-parallel chunking.
+    nodes = [
+        helper.make_node("ReduceMean", ["x_num", "reduce_axes"], ["prob"], name="batch_mean", keepdims=1),
+    ]
+    out_red = helper.make_tensor_value_info("prob", TensorProto.FLOAT, [1, 4])
+    p = make_model("extra_batch_reduce.onnx", nodes, [x_in], [out_red], [init("reduce_axes", np.array([0], dtype=np.int64))], opset=20)
+    yb = np.array([
+        [1.0, 2.0, 3.0, 4.0],
+        [5.0, 6.0, 7.0, 8.0],
+        [9.0, 10.0, 11.0, 12.0],
+    ], dtype=np.float32)
+    write_case(cases, "unsafe_reduce", p, {"x_num": yb}, run_ort(p, {"x_num": yb}))
     with open(os.path.join(OUT_DIR, "extra_ops.json"), "w") as f:
         json.dump(cases, f, indent=2)
     print("wrote extra_ops.json with", list(cases))

@@ -2,6 +2,8 @@ package onnxrt
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/llgoer/boostree/internal/onnxproto"
 )
@@ -191,7 +193,13 @@ func (m *Model) evalStep(w *workspace, st *step, ins []*Tensor, outs []*Tensor) 
 		t, err := evalMatMul(w, ins)
 		return finishStep(outs, t, err)
 	case "Gemm":
-		t, err := evalGemm(w, st, ins)
+		var t *Tensor
+		var err error
+		if st.fusedBN || st.fusedAct != "" {
+			t, err = evalFusedGemm(w, st, ins)
+		} else {
+			t, err = evalGemm(w, st, ins)
+		}
 		return finishStep(outs, t, err)
 	case "BatchNormalization":
 		return evalBatchNormalization(w, st, ins, outs)
@@ -428,6 +436,156 @@ func (m *Model) OutputShape(feeds []*Tensor) ([]int, error) {
 	return cloneIntSlice(outs[0].Shape), nil
 }
 
+func (m *Model) outputRowWidth() int {
+	if len(m.outputs) != 1 || !m.outputs[0].HasShape || len(m.outputs[0].Shape) == 0 {
+		return -1
+	}
+	n := 1
+	for _, d := range m.outputs[0].Shape[1:] {
+		if d < 0 {
+			return -1
+		}
+		n *= d
+	}
+	if n <= 0 {
+		return -1
+	}
+	return n
+}
+
+// parallelWorkers decides whether row-parallel execution is safe and useful.
+// Only models whose ranked inputs all declare a dynamic batch dimension can be
+// split; rows=1 and small automatic batches stay on the allocation-free
+// single-row path.
+func (m *Model) parallelWorkers(feeds []*Tensor, requested int) int {
+	if requested == 1 || !m.parallelSafe {
+		return 1
+	}
+	batch := 0
+	for i := range m.inputs {
+		in := m.inputs[i]
+		f := feeds[i]
+		if f == nil || len(f.Shape) == 0 {
+			continue
+		}
+		if !in.HasShape || len(in.Shape) == 0 || in.Shape[0] >= 0 {
+			return 1
+		}
+		b := f.Shape[0]
+		if batch == 0 {
+			batch = b
+		} else if b != batch {
+			return 1
+		}
+	}
+	if batch <= 1 {
+		return 1
+	}
+	if requested > 1 {
+		if requested > batch {
+			return batch
+		}
+		return requested
+	}
+	// Automatic policy: only parallelize batches large enough to amortize
+	// goroutine/workspace overhead, with at least 16 rows per worker.
+	if batch < 32 {
+		return 1
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if maxByRows := batch / 16; maxByRows < workers {
+		workers = maxByRows
+	}
+	if workers < 2 {
+		return 1
+	}
+	if workers > batch {
+		workers = batch
+	}
+	return workers
+}
+
+func (m *Model) predictParallel(feeds []*Tensor, out []float32, workers, rowWidth int, wantShape bool) ([]int, error) {
+	batch := 0
+	for i := range feeds {
+		f := feeds[i]
+		in := m.inputs[i]
+		if f != nil && len(f.Shape) > 0 && in.HasShape && len(in.Shape) > 0 && in.Shape[0] < 0 {
+			batch = f.Shape[0]
+			break
+		}
+	}
+	if need := batch * rowWidth; len(out) < need {
+		return nil, fmt.Errorf("output slice too short: need %d, got %d", need, len(out))
+	}
+	chunkRows := (batch + workers - 1) / workers
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	var shapeOnce sync.Once
+	var outShape []int
+	setErr := func(err error) {
+		errOnce.Do(func() { firstErr = err })
+	}
+	for w := 0; w < workers; w++ {
+		start := w * chunkRows
+		if start >= batch {
+			break
+		}
+		end := start + chunkRows
+		if end > batch {
+			end = batch
+		}
+		rows := end - start
+		wg.Add(1)
+		go func(start, rows int) {
+			defer wg.Done()
+			ws := getWorkspace(m)
+			defer putWorkspace(ws)
+			subFeeds := ws.sliceFeeds(feeds, start, rows, batch)
+			outs, err := m.runWithWorkspace(ws, subFeeds)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			if len(outs) != 1 {
+				setErr(fmt.Errorf("model has %d outputs; Predict requires exactly 1 output", len(outs)))
+				return
+			}
+			res := outs[0]
+			if res.DType != Float32 {
+				setErr(fmt.Errorf("model output must be float32, got %s", res.DType))
+				return
+			}
+			if res.Numel() != rows*rowWidth {
+				setErr(fmt.Errorf("parallel chunk produced %d output values, want %d", res.Numel(), rows*rowWidth))
+				return
+			}
+			copy(out[start*rowWidth:(start+rows)*rowWidth], res.F32)
+			if wantShape {
+				shapeOnce.Do(func() {
+					sh := cloneIntSlice(res.Shape)
+					if len(sh) > 0 {
+						sh[0] = batch
+					}
+					outShape = sh
+				})
+			}
+		}(start, rows)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if wantShape {
+		return outShape, nil
+	}
+	return nil, nil
+}
+
 func (m *Model) predict(feeds []*Tensor, out []float32, workers int, wantShape bool) ([]int, error) {
 	if workers < 0 {
 		return nil, fmt.Errorf("workers must be >= 0 (got %d)", workers)
@@ -447,6 +605,13 @@ func (m *Model) predict(feeds []*Tensor, out []float32, workers int, wantShape b
 				return sh, nil
 			}
 			return nil, nil
+		}
+	}
+	if workers != 1 {
+		if rowWidth := m.outputRowWidth(); rowWidth > 0 {
+			if n := m.parallelWorkers(feeds, workers); n > 1 {
+				return m.predictParallel(feeds, out, n, rowWidth, wantShape)
+			}
 		}
 	}
 	w := getWorkspace(m)

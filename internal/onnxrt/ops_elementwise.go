@@ -146,7 +146,7 @@ func evalBinaryElementwise(w *workspace, op string, a, b *Tensor) (*Tensor, erro
 	if op == "Pow" && a.DType != Float32 {
 		return nil, fmt.Errorf("Pow is only supported for float32 tensors (got %s)", a.DType)
 	}
-	out, err := w.newTensor(a.DType, outShape)
+	out, err := w.newTensorUninit(a.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +366,7 @@ func evalClip(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if minSet && maxSet && minF > maxF {
 		return nil, fmt.Errorf("Clip min %v > max %v", minF, maxF)
 	}
-	out, err := w.newTensor(x.DType, x.Shape)
+	out, err := w.newTensorUninit(x.DType, x.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +420,7 @@ func evalUnaryFloat(w *workspace, op string, alpha float32, x *Tensor) (*Tensor,
 	default:
 		return nil, fmt.Errorf("unsupported unary op %s", op)
 	}
-	out, err := w.newTensor(Float32, x.Shape)
+	out, err := w.newTensorUninit(Float32, x.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +493,7 @@ func castTensor(w *workspace, x *Tensor, target DType) (*Tensor, error) {
 	if x.DType == target {
 		return w.view(x, x.Shape)
 	}
-	out, err := w.newTensor(target, x.Shape)
+	out, err := w.newTensorUninit(target, x.Shape)
 	if err != nil {
 		return nil, err
 	}

@@ -135,7 +135,8 @@
   - 单输入：`input_features`（float32 `[N,F+D]`），图内通过 `Slice` + `Cast` 得到类别索引；
   - 支持动态 batch（`batch` 符号维），batch=0 返回 0 行结果。
 - **算子子集**：`Gather`、`GatherElements`、`Concat`、`Reshape`、`Shape`、`Slice`、`Squeeze`、`Unsqueeze`、`Flatten`、`Transpose`、`Expand`、`Tile`、`Split`、`Add`、`Sub`、`Mul`、`Div`、`Pow`、`Min`、`Max`、`Clip`、`ReduceSum`、`ReduceMean`、`Softmax`、`LogSoftmax`、`MatMul`、`Gemm`、`BatchNormalization`（eval）、`Relu`、`Sigmoid`、`Tanh`、`LeakyRelu`、`Gelu`、`Erf`、`HardSwish`、`Swish`、`Mish`、`Softplus`、`Dropout`（eval）、`LayerNormalization`、`Identity`、`Cast`、`Constant`。
-- **执行与内存**：`internal/onnxrt` 使用 workspace arena 与张量/临时缓冲池化（`sync.Pool`），形状/步长/坐标等元数据均从 arena 分配；`BatchNormalization` 在参数全为常量初始化器时于加载期折叠 `scale/sqrt(var+eps)` 与偏移；`Split`/`LayerNormalization` 等多输出算子支持任意输出数（`stepOuts` 复用）。DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op, 0 allocs/op`。
+- **执行与内存**：`internal/onnxrt` 使用 workspace arena 与张量/临时缓冲池化（`sync.Pool`），形状/步长/坐标等元数据均从 arena 分配；加载期执行编译期简化：消除 `Identity` 别名、在参数全为常量初始化器时折叠 `BatchNormalization` 的 `scale/sqrt(var+eps)` 与偏移、融合 `Gemm → BatchNormalization → 激活` 链（单消费者且非图输出）；`Split`/`LayerNormalization` 等多输出算子支持任意输出数（`stepOuts` 复用）；可完全覆写的算子使用未清零张量分配。DeepFM fixture 上 `PredictOne`/`Predict` 预热后为 `0 B/op, 0 allocs/op`。
+- **批量并行**：批量 `Predict` 支持 `PredictOptions.Workers` 按行分块并行（`0` 自动，仅当模型通过静态并行安全分析且所有带形状的输入均声明动态 batch、batch ≥ 32 时启用）。分析器对 `Shape` 传播、batch 轴归约（`ReduceSum`/`ReduceMean` 等）、`Concat`/`Split`/`Softmax`/`LogSoftmax`/`GatherElements`/`LayerNormalization` 跨 batch 轴使用、`Transpose` 轴交换等情形保守拒绝，回退串行；`PredictOne` 与固定 batch 模型始终串行。并行结果与逐块串行一致（测试覆盖 Workers 2/3/4/8）。
 - **语义约定**：
   - `BatchNormalization` 仅支持推理态（`training_mode=0` 或省略），使用 `input_mean`/`input_var`；
   - `Dropout` 仅支持推理态（`training_mode` 为 false/省略），否则拒绝；

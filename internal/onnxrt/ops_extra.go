@@ -46,7 +46,7 @@ func evalGelu(w *workspace, st *step, x *Tensor) (*Tensor, error) {
 	if approx != "none" && approx != "tanh" {
 		return nil, fmt.Errorf("unsupported Gelu approximate %q", approx)
 	}
-	out, err := w.newTensor(Float32, x.Shape)
+	out, err := w.newTensorUninit(Float32, x.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func evalSoftmax(w *workspace, st *step, ins []*Tensor, logMode bool) (*Tensor, 
 			tail *= d
 		}
 	}
-	out, err := w.newTensor(Float32, x.Shape)
+	out, err := w.newTensorUninit(Float32, x.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +189,7 @@ func evalMinMax(w *workspace, st *step, ins []*Tensor, isMax bool) (*Tensor, err
 			return nil, err
 		}
 	}
-	out, err := w.newTensor(first.DType, outShape)
+	out, err := w.newTensorUninit(first.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +312,7 @@ func evalLayerNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tenso
 	for _, d := range x.Shape[:axis] {
 		outer *= d
 	}
-	out, err := w.newTensor(Float32, x.Shape)
+	out, err := w.newTensorUninit(Float32, x.Shape)
 	if err != nil {
 		return err
 	}
@@ -329,10 +329,10 @@ func evalLayerNormalization(w *workspace, st *step, ins []*Tensor, outs []*Tenso
 				statShape[d] = 1
 			}
 		}
-		if meanT, err = w.newTensor(Float32, statShape); err != nil {
+		if meanT, err = w.newTensorUninit(Float32, statShape); err != nil {
 			return err
 		}
-		if invT, err = w.newTensor(Float32, statShape); err != nil {
+		if invT, err = w.newTensorUninit(Float32, statShape); err != nil {
 			return err
 		}
 	}
@@ -398,7 +398,7 @@ func evalExpand(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Expand: %w", err)
 	}
-	out, err := w.newTensor(x.DType, outShape)
+	out, err := w.newTensorUninit(x.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +467,7 @@ func evalTile(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 		}
 		outShape[d] = x.Shape[d] * int(r)
 	}
-	out, err := w.newTensor(x.DType, outShape)
+	out, err := w.newTensorUninit(x.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +536,7 @@ func evalGatherElements(w *workspace, st *step, ins []*Tensor) (*Tensor, error) 
 			return nil, fmt.Errorf("GatherElements indices dim %d is %d, larger than data dim %d", d, indices.Shape[d], data.Shape[d])
 		}
 	}
-	out, err := w.newTensor(data.DType, indices.Shape)
+	out, err := w.newTensorUninit(data.DType, indices.Shape)
 	if err != nil {
 		return nil, err
 	}
@@ -683,7 +683,7 @@ func evalSplit(w *workspace, st *step, ins []*Tensor, outs []*Tensor) error {
 	offsetAxis := 0
 	for i := 0; i < nOut; i++ {
 		shape[axis] = sizes[i]
-		out, err := w.newTensor(x.DType, shape)
+		out, err := w.newTensorUninit(x.DType, shape)
 		if err != nil {
 			return err
 		}

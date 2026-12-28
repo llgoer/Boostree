@@ -95,7 +95,7 @@ func evalGather(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 			n++
 		}
 	}
-	out, err := w.newTensor(data.DType, outShape)
+	out, err := w.newTensorUninit(data.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +179,7 @@ func evalConcat(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 		sumAxis += t.Shape[axis]
 	}
 	outShape[axis] = sumAxis
-	out, err := w.newTensor(first.DType, outShape)
+	out, err := w.newTensorUninit(first.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func evalShape(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	n := end - start
 	sh := w.allocInts(1)
 	sh[0] = n
-	out, err := w.newTensor(Int64, sh)
+	out, err := w.newTensorUninit(Int64, sh)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +431,7 @@ func evalSlice(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 			outShape[d] = (pEnd[d] - pStart[d] + pStep[d] - 1) / pStep[d]
 		}
 	}
-	out, err := w.newTensor(data.DType, outShape)
+	out, err := w.newTensorUninit(data.DType, outShape)
 	if err != nil {
 		return nil, err
 	}
@@ -679,7 +679,7 @@ func evalTranspose(w *workspace, st *step, ins []*Tensor) (*Tensor, error) {
 	for i, p := range perm {
 		outShape[i] = x.Shape[p]
 	}
-	out, err := w.newTensor(x.DType, outShape)
+	out, err := w.newTensorUninit(x.DType, outShape)
 	if err != nil {
 		return nil, err
 	}

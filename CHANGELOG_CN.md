@@ -38,6 +38,8 @@
   - 纯 Go ONNX 子集执行器，支持 `Gather`、`Concat`、`Reshape`/`Shape`/`Slice`/`Squeeze`/`Unsqueeze`/`Flatten`/`Transpose`、逐元素 `Add`/`Sub`/`Mul`/`Div`/`Pow`、`Clip`、`ReduceSum`/`ReduceMean`、`MatMul`、`Gemm`、推理态 `BatchNormalization`/`Dropout`、`Relu`/`Sigmoid`/`Tanh`/`LeakyRelu`、`Identity`/`Cast`/`Constant`。
   - 提供 `deepfm.Load` / `LoadBytes` / `LoadReader`、`Info` / `Inputs` / `Outputs`、`ValidateInputs`、`OutputShape`、`Predict` 与单行 `PredictOne`；支持两输入（`x_cat` + `x_num`）与单输入 DeepFM 布局、动态 batch、`ApplyPlatt` / `ApplyPlattInPlace` 后处理 helper。
   - 生成黄金 fixture 并与 ONNX Runtime 对齐（容差 `1e-4`）；新增基准测试与并发推理测试。
+  - 加载期图化简：消除 `Identity` 别名、折叠常量 `BatchNormalization` 参数、融合 `Gemm → BatchNormalization → 激活` 链，并对完全覆写的输出使用未清零张量分配。
+  - 批量 `Predict` 支持 `PredictOptions.Workers` 按行并行（`0` 自动，仅动态 batch 且行间无耦合的计算图在 batch ≥ 32 时启用；静态分析器拒绝 batch 轴归约/混合并回退串行；`PredictOne` 与固定 batch 模型始终串行）。
   - 独立测试脚本：`testscripts/deepfm_train_export.py`（合成数据训练、导出两输入/单输入 ONNX 并做 ONNX Runtime 校验）与 `testscripts/deepfm_smoke_test.py`（Go `deepfm` 与 ONNX Runtime 端到端一致性）；`deepfm/testdata/gen_fixtures.py` 复用该独立导出脚本。
 - 加固 scikit-learn 预处理：不支持的 `ColumnTransformer` transformer（如 `StandardScaler`、`np.log1p`）现在会明确报错，不再当作透传；修复 `ColumnTransformer.transformers_` 依赖的 pickle 协议 4 list memo 更新。
 - 现代 XGBoost API：

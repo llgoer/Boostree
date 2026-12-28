@@ -80,9 +80,23 @@ func TestDeepFMExtraOpsMatchORT(t *testing.T) {
 			if d := maxDiff(out, want); d > 1e-4 {
 				t.Fatalf("batch max diff %.6g > 1e-4\n got=%v\nwant=%v", d, out, want)
 			}
+			// Explicit workers must produce the same result. Row-parallel graphs
+			// use the parallel path; batch-axis reductions must stay sequential.
+			outW := make([]float32, len(tc.Expected))
+			if err := m.Predict(feeds, outW, PredictOptions{Workers: 4}); err != nil {
+				t.Fatalf("Predict Workers=4: %v", err)
+			}
+			if d := maxDiff(outW, want); d > 1e-4 {
+				t.Fatalf("workers max diff %.6g > 1e-4\n got=%v\nwant=%v", d, outW, want)
+			}
 
 			// PredictOne per row using unbatched input shapes.
 			shape := m.Outputs()[0].Shape
+			if len(shape) > 1 && shape[0] > 0 {
+				// Output batch is fixed (for example a batch-axis reduction), so
+				// per-row PredictOne is not equivalent to one output row.
+				return
+			}
 			perRow := 1
 			if len(shape) > 1 && shape[len(shape)-1] > 0 {
 				perRow = shape[len(shape)-1]

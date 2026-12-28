@@ -1201,7 +1201,7 @@ func validateStepStatic(st *step, ins []valueMeta, consts []*Tensor, outCount in
 	}
 }
 
-func validateModelStatic(steps []step, inputs []ValueInfo, consts []*Tensor, numSlots int) error {
+func validateModelStatic(steps []step, inputs []ValueInfo, consts []*Tensor, numSlots int) ([]valueMeta, error) {
 	v := &staticValidator{
 		steps:       steps,
 		inputs:      inputs,
@@ -1209,5 +1209,8 @@ func validateModelStatic(steps []step, inputs []ValueInfo, consts []*Tensor, num
 		metas:       make([]valueMeta, numSlots),
 		knownBySlot: make([]bool, numSlots),
 	}
-	return v.validate()
+	if err := v.validate(); err != nil {
+		return nil, err
+	}
+	return v.metas, nil
 }

@@ -80,6 +80,33 @@ func BenchmarkDeepFMPredictBatch(b *testing.B) {
 	}
 }
 
+func BenchmarkDeepFMPredictBatchParallel(b *testing.B) {
+	fixtures := loadFixtures(b)
+	fx := fixtures["app_bn"]
+	m, err := Load(filepath.Join("testdata", fx.TwoFile), LoadOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const rows = 64
+	cat, num, catCols, numCols := repeatTwoInputFixture(fx, rows)
+	feeds := []Tensor{
+		Int64Tensor(cat, rows, catCols),
+		Float32Tensor(num, rows, numCols),
+	}
+	out := make([]float32, rows)
+	opt := PredictOptions{Workers: 4}
+	if err := m.Predict(feeds, out, opt); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := m.Predict(feeds, out, opt); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkDeepFMLoad(b *testing.B) {
 	data, err := os.ReadFile(filepath.Join("testdata", "fixture_app_bn.onnx"))
 	if err != nil {
